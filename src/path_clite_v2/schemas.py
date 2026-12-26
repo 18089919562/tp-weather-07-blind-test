@@ -962,10 +962,21 @@ def _classify_arrivals(
     return effective, tier
 
 
-def recompute_effective_avail_and_tier(df: pd.DataFrame) -> pd.DataFrame:
+def _missing_group_timestamps(input_cols: set[str]) -> set[str]:
+    return {
+        f"{group}_{suffix}" for group in FORECAST_FIELD_GROUPS
+        for suffix in ("first_seen_utc", "upstream_lm_utc")
+    } - input_cols
+
+
+def recompute_effective_avail_and_tier(
+    df: pd.DataFrame, *, _legacy_inherit_groups: set[str] | None = None,
+) -> pd.DataFrame:
     """Rebuild arrival times and downgrade tiers independently for each populated group."""
     out = df.copy()
     empty_ts = pd.Series(pd.NaT, index=out.index, dtype="datetime64[ns, UTC]")
+    if _legacy_inherit_groups is None:
+        _legacy_inherit_groups = _missing_group_timestamps(set(df.columns))
     empty_tier = pd.Series(None, index=out.index, dtype=object)
     lm = to_utc_ns(out.get("upstream_last_modified_utc", empty_ts))
     fs = to_utc_ns(out.get("wall_clock_first_seen_utc", empty_ts))
@@ -980,15 +991,14 @@ def recompute_effective_avail_and_tier(df: pd.DataFrame) -> pd.DataFrame:
         populated = out[[col for col in values if col in out]].notna().any(axis=1)
         lm_key, fs_key = f"{group}_upstream_lm_utc", f"{group}_first_seen_utc"
         tier_key = f"{group}_availability_tier"
-        group_fs = to_utc_ns(out.get(fs_key, empty_ts))
-        group_lm = to_utc_ns(out.get(lm_key, empty_ts))
-        # Legacy rows and fresh collector waves have no independent first-seen time.
-        inherit = populated & group_fs.isna()
-        group_fs = group_fs.mask(inherit, fs).where(populated)
-        group_lm = group_lm.mask(inherit & group_lm.isna(), lm).where(populated)
+        # Legacy fallback is per column. A present column containing NaT is
+        # explicit evidence that this group's timestamp is unknown.
+        group_fs = (fs if fs_key in _legacy_inherit_groups else to_utc_ns(out[fs_key])).where(populated)
+        group_lm = (lm if lm_key in _legacy_inherit_groups else to_utc_ns(out[lm_key])).where(populated)
         prior = out.get(tier_key, empty_tier).fillna(out["availability_tier"])
-        prior = prior.mask(inherit & out["availability_tier"].eq("live_unavailable"), "live_unavailable")
-        prior = prior.mask(inherit & prior.eq("live_wallclock_verified"), out["availability_tier"])
+        if fs_key in _legacy_inherit_groups or lm_key in _legacy_inherit_groups:
+            prior = prior.mask(out["availability_tier"].eq("live_unavailable"), "live_unavailable")
+            prior = prior.mask(prior.eq("live_wallclock_verified"), out["availability_tier"])
         eff, tier = _classify_arrivals(group_lm, group_fs, ok, prior)
         out[lm_key], out[fs_key] = group_lm, group_fs
         out[f"{group}_effective_avail_utc"] = eff
@@ -1028,6 +1038,7 @@ def normalize_live_forecasts_v2_df(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize a forecast DataFrame to the exact `LIVE_FORECASTS_V2_SCHEMA`."""
     if df is None or len(df) == 0:
         return empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
+    existing_input_cols = set(df.columns)
     out = df.copy()
     for field in LIVE_FORECASTS_V2_SCHEMA:
         if field.name not in out.columns:
@@ -1065,7 +1076,9 @@ def normalize_live_forecasts_v2_df(df: pd.DataFrame) -> pd.DataFrame:
     out["fc_wind_raw_ms"] = raw_w
     out["fc_wind_ms"] = clamped_w
 
-    out = recompute_effective_avail_and_tier(out)
+    out = recompute_effective_avail_and_tier(
+        out, _legacy_inherit_groups=_missing_group_timestamps(existing_input_cols)
+    )
     return out[[f.name for f in LIVE_FORECASTS_V2_SCHEMA]]
 
 

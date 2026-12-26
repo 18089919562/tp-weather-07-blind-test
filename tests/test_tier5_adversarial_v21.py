@@ -1621,3 +1621,78 @@ def test_t5_40_p2_both_icon_grid_caches_include_all_station_coordinates() -> Non
             arr[i] += 0.25
             assert key(lat, lon) != baseline
             arr[i] -= 0.25
+
+
+def test_round2_source_upgrade_cannot_backdate_synop_into_history_or_scoring():
+    from path_clite_v2.obs_collector_v2 import merge_live_obs_v2
+
+    early = _mk_late_obs().assign(
+        obs_source_primary="AWC_METAR", obs_t2m_c=1.0,
+        obs_first_seen_utc=_T0 + _D("1D10min"), obs_tmax_24h_c=np.nan,
+    )
+    late = _mk_late_obs().assign(obs_source_primary="OGIMET_SYNOP", obs_tmax_24h_c=50.)
+    merged = merge_live_obs_v2(early, late)
+    assert len(merged) == 1 and merged.obs_source_primary.iat[0] == "OGIMET_SYNOP"
+    assert merged.obs_t2m_c.iat[0] == 42.25 and merged.obs_tmax_24h_c.iat[0] == 50.
+    assert merged.obs_first_seen_utc.iat[0] == _T0 + _D("6D")
+    assert lv._validate_and_filter_obs(merged, _T0 + _D("2D")).empty
+    seed = load_seed_bundle(resolve_paths().seed_dir)
+    for days in (2, 6):
+        history = build_causal_history_df(
+            seed, max_query_init_utc=_T0 + _D(days=days),
+            live_forecasts_df=_mk_wave(344), live_obs_df=merged, cutoff_mode=_PROSP,
+        )
+        match = history.loc[(history.station_id == _STN) & (history.forecast_init_time == _T0)]
+        assert match.observation_value.tolist() == ([] if days == 2 else [42.25])
+
+
+@pytest.mark.parametrize("changes,early", [
+    ({}, True), ({"obs_t2m_c": 42.25 + 5e-10}, True),
+    ({"obs_t2m_c": 42.25 + 2e-9}, False), ({"obs_wind_ms": 3.2}, False),
+    ({"obs_tmax_24h_c": 50.}, False), ({"obs_tmin_24h_c": 1.}, False),
+    ({"obs_dpt_c": 0.1}, False), ({"obs_station_pressure_hpa": 800.0}, False),
+    ({"obs_quality_flag": "changed"}, False), ({"obs_extrema_qc_flag": "pass"}, False),
+    ({"obs_source_primary": "OGIMET_SYNOP"}, False),
+])
+def test_round2_earliest_observation_requires_same_source_values_and_qc(changes, early):
+    from path_clite_v2.obs_collector_v2 import merge_live_obs_v2
+
+    old_time = _T0 + _D("1D10min")
+    old = _mk_late_obs().assign(obs_source_primary="AWC_METAR", obs_first_seen_utc=old_time)
+    new = old.assign(obs_first_seen_utc=_T0 + _D("6D"), **changes)
+    for a, b in ((old, new), (new, old)):
+        merged = merge_live_obs_v2(a, b)
+        assert merged.obs_first_seen_utc.tolist() == [old_time if early else _T0 + _D("6D")]
+        if not early:
+            for column, value in changes.items():
+                assert merged[column].iat[0] == value
+
+
+@pytest.mark.parametrize("remaining,expected_attempts", [(119, 0), (120, 0), (125, 1)])
+def test_round2_no_poll_inside_two_minute_buffer(monkeypatch, tmp_path, remaining, expected_attempts):
+    deadline = _T0 + _D("5h45m")
+    now = deadline - _D(seconds=remaining)
+    sleeps = []
+    calls = []
+
+    def sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += _D(seconds=seconds + 1)
+
+    def missing(*args, **kwargs):
+        calls.append(now)
+        return normalize_live_forecasts_v2_df(_mk_wave(344).assign(
+            model_name="noaa_aigfs", missing_reason="http_404_not_published",
+        ))
+
+    monkeypatch.setattr(collectors_v2, "utc_now", lambda: now)
+    monkeypatch.setattr(collectors_v2.time, "sleep", sleep)
+    monkeypatch.setattr(collectors_v2, "fetch_noaa_aigfs", missing)
+    _, report = collectors_v2.collect_cycle_forecasts_v2(
+        _T0, paths=resolve_paths(artifacts_dir=tmp_path), stations_df=pd.DataFrame(),
+        leads=[24], extrema_leads=[], models=["noaa_aigfs"], poll_until_utc=deadline,
+    )
+    assert report["poll_attempts"] == len(calls) == expected_attempts
+    assert sleeps == ([5.] if expected_attempts else [])
+

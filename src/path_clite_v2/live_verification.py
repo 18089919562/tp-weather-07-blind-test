@@ -599,6 +599,8 @@ def verify_live_blind_test(
     )
 
     obs_cut_ts = to_utc_ns(obs_cutoff_utc) if obs_cutoff_utc is not None else utc_now()
+    win_start_ts = to_utc_ns(TARGET_8_WEEK_START_UTC)
+    win_end_ts = to_utc_ns(TARGET_8_WEEK_END_UTC)
     obs_raw = pd.read_parquet(op) if op.is_file() else pd.DataFrame()
     obs_df = _validate_and_filter_obs(obs_raw, obs_cut_ts)
 
@@ -632,6 +634,7 @@ def verify_live_blind_test(
     unverified_future_rows = 0
     post_valid_excluded_rows = 0
     all_rows_scored: list[dict[str, Any]] = []
+    prospective_verified_days: set[str] = set()
 
     if snap_frames and len(obs_df) > 0:
         snaps = pd.concat(snap_frames, axis=0, ignore_index=True)
@@ -694,6 +697,13 @@ def verify_live_blind_test(
             pack = _StratumArrayPack(g_base, obs_col, cohort_sets=cohort_sets)
             if pack.n_rows == 0:
                 continue
+
+            if cmode == "prospective_strict":
+                # Slot construction already excludes nonfinite predictions and
+                # observations for this specific target. Count UTC cycle days.
+                verified = pd.to_datetime(np.unique(pack.slot_init_ns), unit="ns", utc=True)
+                in_window = verified[(win_start_ts <= verified) & (verified <= obs_cut_ts)]
+                prospective_verified_days.update(in_window.strftime("%Y-%m-%d"))
 
             init_masks: list[tuple[str, np.ndarray]] = [
                 ("all_00z_12z", np.ones(pack.n_rows, dtype=bool)),
@@ -782,14 +792,19 @@ def verify_live_blind_test(
 
     # Calendar coverage audit (100% honest about physical 56-day winter requirement!)
     all_prosp_days = sorted({ts.date() for ts in prospective_cycles})
-    prosp_days = sorted({ts.strftime("%Y-%m-%d") for ts in prospective_nonempty_cycles})
-    prosp_weeks = sorted({str(ts.tz_localize(None).to_period(BOOTSTRAP_WEEK_FREQ)) for ts in prospective_nonempty_cycles})
+    prospective_nonempty_in_window = [
+        ts for ts in prospective_nonempty_cycles if win_start_ts <= ts <= obs_cut_ts
+    ]
+    prosp_days = sorted({ts.strftime("%Y-%m-%d") for ts in prospective_nonempty_in_window})
+    prosp_weeks = {ts.tz_localize(None).to_period(BOOTSTRAP_WEEK_FREQ) for ts in prospective_nonempty_in_window}
+    prosp_verified_days = sorted(prospective_verified_days)
     retro_days = sorted({ts.strftime("%Y-%m-%d") for ts in retroactive_cycles})
     retro_weeks = sorted({str(ts.tz_localize(None).to_period(BOOTSTRAP_WEEK_FREQ)) for ts in retroactive_cycles})
 
     n_prosp_days = len(prosp_days)
-    elapsed = bool(obs_cut_ts >= to_utc_ns(TARGET_8_WEEK_END_UTC))
+    elapsed = bool(obs_cut_ts >= win_end_ts)
     covered = bool(ledger_ver.valid and n_prosp_days >= 56)
+    complete = bool(covered and len(prosp_verified_days) >= 56 and len(scores_df) > 0 and elapsed)
     calendar_audit = {
         "target_8_week_start_utc": TARGET_8_WEEK_START_UTC,
         "target_8_week_end_utc": TARGET_8_WEEK_END_UTC,
@@ -798,6 +813,12 @@ def verify_live_blind_test(
         "n_prospective_strict_entries": len(prospective_cycles),
         "n_prospective_strict_nonempty_entries": len(prospective_nonempty_cycles),
         "n_prospective_all_entry_days": len(all_prosp_days),
+        "n_prospective_out_of_window_entries": sum(
+            1 for ts in prospective_cycles if not win_start_ts <= ts <= obs_cut_ts
+        ),
+        "n_prospective_verified_days": len(prosp_verified_days),
+        "prospective_verified_dates": prosp_verified_days,
+        "scientific_verification_complete": complete,
         "n_prospective_nonempty_days": n_prosp_days,
         "prospective_nonempty_dates": prosp_days,
         "calendar_window_elapsed": elapsed,
@@ -805,7 +826,7 @@ def verify_live_blind_test(
         "n_prospective_days": n_prosp_days,
         "n_prospective_iso_weeks": len(prosp_weeks),
         "prospective_dates": prosp_days,
-        "eight_week_window_complete": covered and elapsed,
+        "eight_week_window_complete": complete,
         "planned_schedule_status_note": (
             "Physically completing >=8 weeks (56 calendar days) of real-time winter prospective blind testing "
             "requires continuous calendar progression from 2026-12-25 through 2027-02-19+ via the deployed "

@@ -2,19 +2,19 @@ name: Path C-Lite v2 Blind Test (Arrival-Time Cutoff & >=8-Week Winter Ledger)
 
 on:
   schedule:
-    # --- Pre-cutoff wave-aligned harvesters (outside 90m 12h-paired pre-cutoff exclusion windows; hard-stop 30s before T_cut) ---
-    - cron: '22 22 * * *'   # MOSMIX pre-init harvest (21Z MOSMIX for next 00Z cycle; empirical pub +75..77m, bounded 15m poll)
-    - cron: '22 10 * * *'   # MOSMIX pre-init harvest (09Z MOSMIX for 12Z cycle; empirical pub +75..77m, bounded 15m poll)
+    # --- Pre-cutoff wave-aligned harvesters (outside 90m 12h-paired pre-cutoff exclusion windows; stop new polls 120s before deadline) ---
+    - cron: '35 22 * * *'   # MOSMIX pre-init harvest (21Z MOSMIX for next 00Z cycle; empirical pub +75..77m, bounded 15m poll)
+    - cron: '35 10 * * *'   # MOSMIX pre-init harvest (09Z MOSMIX for 12Z cycle; empirical pub +75..77m, bounded 15m poll)
     - cron: '20 3 * * *'    # 00Z Wave 1 harvest (ICON, GFS, AI-GFS, GEFS)
-    - cron: '10 4 * * *'    # 00Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling until 05:44:30Z)
+    - cron: '10 4 * * *'    # 00Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling no later than 05:43:00Z)
     - cron: '45 6 * * *'    # 00Z Wave 3a harvest (AIFS-ENS, NAEFS BC)
     - cron: '40 7 * * *'    # 00Z Wave 3b harvest (IFS 0.25 + early CMA GRAPES ~07:23Z within <=60m)
-    - cron: '25 8 * * *'    # 00Z Wave 4 pre-Full harvest (late CMA GRAPES ~09:27Z + polls IFS 0.1 until 09:59:30Z)
+    - cron: '25 8 * * *'    # 00Z Wave 4 pre-Full harvest (late CMA GRAPES ~09:27Z + polls IFS 0.1 no later than 09:58:00Z)
     - cron: '20 15 * * *'   # 12Z Wave 1 harvest (ICON, GFS, AI-GFS, GEFS)
-    - cron: '10 16 * * *'   # 12Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling until 17:44:30Z)
+    - cron: '10 16 * * *'   # 12Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling no later than 17:43:00Z)
     - cron: '45 18 * * *'   # 12Z Wave 3a harvest (AIFS-ENS, NAEFS BC)
     - cron: '40 19 * * *'   # 12Z Wave 3b harvest (IFS 0.25 + early CMA GRAPES ~19:23Z within <=60m)
-    - cron: '25 20 * * *'   # 12Z Wave 4 pre-Full harvest (late CMA GRAPES ~21:27Z + polls IFS 0.1 until 21:59:30Z)
+    - cron: '25 20 * * *'   # 12Z Wave 4 pre-Full harvest (late CMA GRAPES ~21:27Z + polls IFS 0.1 no later than 21:58:00Z)
 
     # Four daily seals. The CLI waits for the first full second after cutoff.
     - cron: '45 5,17 * * *'  # 00Z & 12Z Fast Cutoff Seal
@@ -69,7 +69,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: path-clite-v2-blind-test
+  group: >-
+    path-clite-v2-${{
+      (github.event.schedule == '45 5,17 * * *' || github.event.schedule == '0 10,22 * * *' || startsWith(github.event.inputs.action, 'seal-'))
+      && 'seal'
+      || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || 'harvest')
+    }}
   cancel-in-progress: false
 
 env:
@@ -133,7 +138,7 @@ jobs:
             MODE="prospective_strict"
             DRY_RUN="false"
             case "$CRON" in
-              "22 22 * * *"|"22 10 * * *") ACTION="harvest-mosmix";   CYCLE="next" ;;
+              "35 22 * * *"|"35 10 * * *") ACTION="harvest-mosmix";   CYCLE="next" ;;
               "20 3 * * *"|"20 15 * * *")  ACTION="harvest-wave1";    CYCLE="auto" ;;
               "10 4 * * *"|"10 16 * * *")  ACTION="harvest-pre-fast"; CYCLE="auto" ;;
               "45 5,17 * * *")             ACTION="seal-fast";        CYCLE="auto" ;;
@@ -169,7 +174,7 @@ jobs:
               python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave1 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
               ;;
             harvest-pre-fast)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 95 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 80 --poll-interval-s 90
               ;;
             harvest-wave1b)
               python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 50 --poll-interval-s 90
@@ -184,7 +189,7 @@ jobs:
               python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models ecmwf_ifs_hres,cma_grapes_global --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 20 --poll-interval-s 90
               ;;
             harvest-wave4)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave4 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 95 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave4 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 80 --poll-interval-s 90
               ;;
             seal-fast)
               python -m path_clite_v2.cli seal-cutoff --cycle-utc "$CYCLE" --cutoff-channel fast --cutoff-mode "$MODE" --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72
@@ -210,7 +215,7 @@ jobs:
         run: |
           python -m path_clite_v2.cli verify-ledger --require-nonempty
 
-      - name: Commit & Fast-Forward Push Immutable Ledger to blind-test-ledger (retry x3)
+      - name: Commit & Fast-Forward Push Immutable Ledger to blind-test-ledger (retry x5)
         if: success() && steps.dispatch.outputs.dry_run == 'false'
         env:
           ACTION: ${{ steps.dispatch.outputs.action }}
@@ -223,12 +228,14 @@ jobs:
           fi
           TS_UTC="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           git commit -m "path_clite_v2($ACTION): seal/update ledger at ${TS_UTC}"
-          for attempt in 1 2 3; do
+          for attempt in 1 2 3 4 5; do
             if git push origin blind-test-ledger; then
               echo "Pushed blind-test-ledger cleanly on attempt ${attempt}"
               exit 0
             fi
             echo "Push conflict on attempt ${attempt}; rebasing fast-forward..."
+            if [ "$attempt" -eq 5 ]; then exit 1; fi
+            sleep $((attempt * 3))
             git pull --rebase origin blind-test-ledger
             python -m path_clite_v2.cli verify-ledger --require-nonempty
           done

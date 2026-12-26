@@ -37,6 +37,11 @@ import requests
 from tp07_eval.official_pp.collectors import (
     ECMWF_MIRRORS,
     NOAA_GFS_MIRRORS,
+    PayloadArrival,
+    ecmwf_payload_arrivals,
+    group_timestamp_columns,
+    latest_payload_arrival,
+    payload_group_arrivals,
     _fetch_ecmwf_entries_parallel,
     _fetch_ecmwf_index_with_failover,
     parse_noaa_idx_ranges,
@@ -407,7 +412,8 @@ def aggregate_24h_forecast_extrema(
                     inputs = [records[step] for step in steps]
                     group = "t2m" if tx_col == tn_col else "extrema"
                     if group == "extrema" and any(
-                        pd.notna(window := r.get("fc_extrema_window_hours")) and window != stride
+                        pd.isna(window := r.get("fc_extrema_window_hours"))
+                        or not math.isfinite(float(window)) or float(window) != float(stride)
                         for r in inputs
                     ):
                         continue
@@ -510,11 +516,11 @@ def fetch_ifs_extrema_steps(
                 slons=slons,
                 max_workers=workers,
             )
-            if pd.isna(lm_ts):
-                lm_ts = parse_http_last_modified(idx_rec.headers.get("Last-Modified"))
             pdict = {str(e["param"]): vals for e, vals in pairs}
-            if reason != "ok" or (tx_key not in pdict and "2t" not in pdict):
+            if reason != "ok" or not want.intersection(pdict):
                 continue
+            groups, (lm_ts, seen_ts) = ecmwf_payload_arrivals([e for e, _ in pairs])
+            stamps = group_timestamp_columns(groups)
 
             done = utc_now()
             for i, (_, srow) in enumerate(stations_df.iterrows()):
@@ -536,6 +542,7 @@ def fetch_ifs_extrema_steps(
                         "forecast_valid_time_utc": vts,
                         "upstream_last_modified_utc": lm_ts,
                         "wall_clock_first_seen_utc": seen_ts,
+                        **stamps,
                         "collector_fetch_done_utc": done,
                         "missing_reason": "ok",
                         "forecast_t2m_c": t2,
@@ -608,19 +615,13 @@ def fetch_gfs_extrema_blocks(
             return []
 
         grib_url = f"{used_base}/{rel_grib}"
-        lm_ts = parse_http_last_modified(idx_rec.headers.get("Last-Modified"))
-        first_seen = idx_rec.wall_clock_seen_utc
+        times: dict[str, PayloadArrival] = {}
         interp: dict[str, np.ndarray] = {}
         for k, ent in matched.items():
             rng = f"bytes={ent['start_byte']}-{ent['end_byte']}" if ent["end_byte"] is not None else f"bytes={ent['start_byte']}-"
             rec = request_with_retry(sess, "GET", grib_url, headers={"Range": rng}, timeout=(10.0, 35.0))
             if rec.error_reason != "ok" or not rec.content:
                 continue
-            lm_g = parse_http_last_modified(rec.headers.get("Last-Modified"))
-            if pd.notna(lm_g):
-                lm_ts = lm_g
-            if rec.wall_clock_seen_utc < first_seen:
-                first_seen = rec.wall_clock_seen_utc
             frames = split_grib2_messages(rec.content)
             if not frames:
                 continue
@@ -628,6 +629,7 @@ def fetch_gfs_extrema_blocks(
                 clean = validate_single_grib2_message(frames[0])
                 vals_interp, _meta = decode_regular_ll_grib2_message(clean, slats, slons)
                 interp[k] = vals_interp
+                times[k] = parse_http_last_modified(rec.headers.get("Last-Modified")), rec.wall_clock_seen_utc
             except Exception:
                 continue
 
@@ -636,6 +638,8 @@ def fetch_gfs_extrema_blocks(
 
         vts = pd.Timestamp(init_ts + pd.Timedelta(hours=h)).as_unit("ns")
         done = utc_now()
+        lm_ts, first_seen = latest_payload_arrival(times.values())
+        stamps = group_timestamp_columns(payload_group_arrivals(times))
         step_rows: list[dict[str, Any]] = []
         for i, (_, srow) in enumerate(stations_df.iterrows()):
             t2 = float(interp["2t"][i] - 273.15) if "2t" in interp and np.isfinite(interp["2t"][i]) else np.nan
@@ -656,6 +660,7 @@ def fetch_gfs_extrema_blocks(
                     "forecast_valid_time_utc": vts,
                     "upstream_last_modified_utc": lm_ts,
                     "wall_clock_first_seen_utc": first_seen,
+                    **stamps,
                     "collector_fetch_done_utc": done,
                     "missing_reason": "ok",
                     "forecast_t2m_c": t2,

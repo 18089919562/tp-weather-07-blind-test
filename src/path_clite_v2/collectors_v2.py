@@ -12,7 +12,7 @@ Adds standalone collectors (100% guarded by `validate_single_grib2_message`):
   + Open-Meteo S3 (`dwd_icon_global_native`) `.om` failover.
 - `fetch_cma_grapes_global`: Open-Meteo S3 (`cma_grapes_global`) `.om` reader, emitting
   `missing_reason="lead_unsupported"` for `lead_h > 120`.
-- Bounded pre-cutoff polling (`poll_until_utc`, hard-stopping `30s` before `T_cut`) for GitHub Actions.
+- Bounded pre-cutoff polling (`poll_until_utc`, hard-stopping `120s` before `T_cut`) for GitHub Actions.
 - Non-fatal `api.open-meteo.com` `HTTP 429` handling + optional read-only M4 cache import for
   retroactive audit (`2026-12-24..25`).
 - Universal `clamp_wind_non_negative()` with clipping audit metadata.
@@ -28,7 +28,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Final, Sequence
+from typing import Any, Final, Mapping, Sequence
 
 import eccodes
 import numpy as np
@@ -44,6 +44,9 @@ from tp07_eval.official_pp.collectors import (
     fetch_open_meteo_dem_ref,
     fetch_raw_nwp_comparators,
     parse_noaa_idx_ranges,
+    PayloadArrival,
+    group_timestamp_columns,
+    payload_group_arrivals,
 )
 from tp07_eval.official_pp.http_utils import (
     MAX_HTTP_THREADS,
@@ -189,8 +192,10 @@ def _build_rows_for_lead(
     wind_ms: np.ndarray | None = None,
     sp_hpa: np.ndarray | None = None,
     grid_elev: np.ndarray | None = None,
+    group_arrivals: Mapping[str, tuple[pd.Timestamp, pd.Timestamp]] | None = None,
 ) -> pd.DataFrame:
     vts = pd.Timestamp(init_ts + pd.Timedelta(hours=int(lead_h))).as_unit("ns")
+    stamps = group_timestamp_columns(group_arrivals or {})
     rows: list[dict[str, Any]] = []
     for i, (_, srow) in enumerate(stations_df.iterrows()):
         u = float(u10_ms[i]) if (u10_ms is not None and np.isfinite(u10_ms[i])) else np.nan
@@ -217,6 +222,7 @@ def _build_rows_for_lead(
                 "forecast_valid_time_utc": vts,
                 "upstream_last_modified_utc": upstream_lm,
                 "wall_clock_first_seen_utc": first_seen,
+                **stamps,
                 "collector_fetch_done_utc": fetch_done,
                 "missing_reason": missing_reason,
                 "forecast_t2m_c": float(t2m_c[i]) if (t2m_c is not None and np.isfinite(t2m_c[i])) else np.nan,
@@ -313,7 +319,7 @@ def fetch_noaa_aigfs(
                 init_ts=init_ts,
                 lead_h=lh,
                 upstream_lm=pd.NaT,
-                first_seen=last_rec.wall_clock_seen_utc,
+                first_seen=done,
                 fetch_done=done,
                 missing_reason=reason,
                 source=used_src,
@@ -322,8 +328,7 @@ def fetch_noaa_aigfs(
 
         entries = parse_noaa_idx_ranges(idx_rec.content.decode("utf-8", errors="replace"))
         grib_url = f"{used_base}/{rel_grib}"
-        lm_ts = parse_http_last_modified(idx_rec.headers.get("Last-Modified"))
-        first_seen = idx_rec.wall_clock_seen_utc
+        times: dict[str, PayloadArrival] = {}
         var_specs = [
             ("2t", "TMP", "2 m above ground", True),
             ("10u", "UGRD", "10 m above ground", False),
@@ -347,12 +352,6 @@ def fetch_noaa_aigfs(
                 if req:
                     break
                 continue
-            if key == "2t":
-                lm_g = parse_http_last_modified(rec.headers.get("Last-Modified"))
-                if pd.notna(lm_g):
-                    lm_ts = lm_g
-                if rec.wall_clock_seen_utc < first_seen:
-                    first_seen = rec.wall_clock_seen_utc
             frames = split_grib2_messages(rec.content)
             if not frames:
                 if req:
@@ -362,11 +361,13 @@ def fetch_noaa_aigfs(
                 clean = validate_single_grib2_message(frames[0])
                 vals_interp, _meta = decode_regular_ll_grib2_message(clean, slats, slons)
                 interp[key] = vals_interp
+                times[key] = parse_http_last_modified(rec.headers.get("Last-Modified")), rec.wall_clock_seen_utc
             except Exception:
                 if req:
                     break
 
         done = utc_now()
+        lm_ts, first_seen = times.get("2t", (pd.NaT, done))
         if "2t" not in interp:
             return _build_rows_for_lead(
                 stations_df=stations_df,
@@ -396,6 +397,7 @@ def fetch_noaa_aigfs(
             missing_reason="ok",
             source=used_src,
             source_url=grib_url,
+            group_arrivals=payload_group_arrivals(times),
             t2m_c=interp["2t"] - 273.15,
             dpt_c=(interp["2d"] - 273.15) if "2d" in interp else None,
             u10_ms=interp.get("10u"),
@@ -538,14 +540,11 @@ def _fetch_openmeteo_s3_model(
                 ignore_index=True,
             )
 
-        first_seen = min(rec_meta.wall_clock_seen_utc, rec_head.wall_clock_seen_utc)
         meta = json.loads(rec_meta.content.decode("utf-8"))
         ref_ts = to_utc_ns(meta["reference_time"])
         valid_times = pd.to_datetime(meta["valid_times"], utc=True)
 
         upstream_lm = parse_http_last_modified(rec_head.headers.get("Last-Modified"))
-        if pd.isna(upstream_lm) and meta.get("created_at"):
-            upstream_lm = to_utc_ns(meta["created_at"])
 
         step_by_lead: dict[int, int] = {}
         for ti, vt in enumerate(valid_times):
@@ -602,6 +601,8 @@ def _fetch_openmeteo_s3_model(
             icon_idx=icon_idx,
             max_workers=max_workers,
         )
+        first_seen = max(rec_meta.wall_clock_seen_utc, rec_head.wall_clock_seen_utc, utc_now())
+        times: dict[str, PayloadArrival] = {"2t": (upstream_lm, first_seen)}
         aux_mats: dict[str, np.ndarray] = {}
         for aux_key, om_file in (
             ("10u", "wind_u_component_10m.om"),
@@ -619,6 +620,10 @@ def _fetch_openmeteo_s3_model(
                     ix=ix,
                     icon_idx=icon_idx,
                     max_workers=max_workers,
+                )
+                times[aux_key] = (
+                    parse_http_last_modified(rh_head.headers.get("Last-Modified")),
+                    max(rh_head.wall_clock_seen_utc, utc_now()),
                 )
             except Exception:
                 continue
@@ -647,6 +652,8 @@ def _fetch_openmeteo_s3_model(
                 )
                 continue
 
+            available = {k: mat[:, ti] for k, mat in aux_mats.items() if ti < mat.shape[1]}
+            lead_times = {k: t for k, t in times.items() if k == "2t" or k in available}
             t2v = t2_mat[:, ti]
             t2v = np.where((t2v >= -95.0) & (t2v <= 65.0), t2v, np.nan)
             dfs.append(
@@ -663,11 +670,10 @@ def _fetch_openmeteo_s3_model(
                     missing_reason="ok",
                     source="OPEN_METEO_S3_DATA_RUN",
                     source_url=t2m_url,
+                    group_arrivals=payload_group_arrivals(lead_times),
                     t2m_c=t2v,
-                    rh_pct=aux_mats["rh"][:, ti] if ("rh" in aux_mats and ti < aux_mats["rh"].shape[1]) else None,
-                    cloud_pct=aux_mats["tcc"][:, ti] if ("tcc" in aux_mats and ti < aux_mats["tcc"].shape[1]) else None,
-                    u10_ms=aux_mats["10u"][:, ti] if ("10u" in aux_mats and ti < aux_mats["10u"].shape[1]) else None,
-                    v10_ms=aux_mats["10v"][:, ti] if ("10v" in aux_mats and ti < aux_mats["10v"].shape[1]) else None,
+                    u10_ms=available.get("10u"),
+                    v10_ms=available.get("10v"),
                 )
             )
         return pd.concat(dfs, axis=0, ignore_index=True) if dfs else empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
@@ -802,30 +808,27 @@ def fetch_dwd_icon_global(
                 continue
 
             vals_d: dict[str, np.ndarray] = {}
-            first_seen = utc_now()
-            lm_ts: Any = pd.NaT
+            times: dict[str, PayloadArrival] = {}
             fail_reason: str | None = None
             for k, p_name, req in params_map:
                 u = f"{DWD_V1_BASE}/icon/p/{p_name}/r/{run_iso}/s/{step_str}.grib2"
                 r = request_with_retry(sess, "GET", u, timeout=(12.0, 60.0), max_attempts=2)
                 if r.error_reason != "ok" or not r.content:
                     if req:
-                        first_seen = r.wall_clock_seen_utc
                         fail_reason = r.error_reason
                         break
                     continue
-                if k == "2t":
-                    first_seen = r.wall_clock_seen_utc
-                    lm_ts = parse_http_last_modified(r.headers.get("Last-Modified"))
                 try:
                     arr, _meta = _decode_unstructured_grib2_safe(split_grib2_messages(r.content)[0])
                     vals_d[k] = arr[icon_idx]
+                    times[k] = parse_http_last_modified(r.headers.get("Last-Modified")), r.wall_clock_seen_utc
                 except Exception:
                     if req:
                         fail_reason = "decode_error"
                         break
 
             done = utc_now()
+            lm_ts, first_seen = times.get("2t", (pd.NaT, done))
             if fail_reason is not None or "2t" not in vals_d:
                 dfs.append(
                     _build_rows_for_lead(
@@ -859,6 +862,7 @@ def fetch_dwd_icon_global(
                         missing_reason="ok",
                         source="DWD_OPENDATA_V1",
                         source_url=t2_url,
+                        group_arrivals=payload_group_arrivals(times),
                         t2m_c=vals_d["2t"] - 273.15,
                         rh_pct=np.clip(vals_d["rh"], 0.0, 100.0) if "rh" in vals_d else None,
                         u10_ms=vals_d.get("10u"),
@@ -931,7 +935,7 @@ def collect_cycle_forecasts_v2(
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Harvest forecasts for one `00Z`/`12Z` cycle across official PP + raw NWP + 24h extrema sub-steps.
 
-    Supports bounded pre-cutoff polling (`poll_until_utc`, hard-stopping `30s` before `T_cut`) and
+    Supports bounded pre-cutoff polling (`poll_until_utc`, hard-stopping `120s` before `T_cut`) and
     hardened `upsert_live_forecasts_v2()` (never overwriting `"ok"` rows, preserving earliest
     `wall_clock_first_seen_utc`, always recomputing `effective_avail_utc` & `availability_tier`).
     """
@@ -989,6 +993,11 @@ def collect_cycle_forecasts_v2(
 
     try:
         while True:
+            # Check absolute time even before the first attempt and after oversleep.
+            if poll_deadline is not None:
+                rem_s = (poll_deadline - utc_now()).total_seconds()
+                if rem_s <= 120.0:
+                    break
             attempt_num += 1
             batch_parts: list[pd.DataFrame] = []
             still_missing_404 = False
@@ -1200,14 +1209,14 @@ def collect_cycle_forecasts_v2(
                 collected_parts.append(batch_df)
                 _, _ = upsert_live_forecasts_v2(batch_df, cfg.live_forecasts_path)
 
-            # Bounded pre-cutoff polling loop (hard-stops >= 30s before T_cut)
+            # Bounded pre-cutoff polling loop (hard-stops >= 120s before T_cut)
             if poll_deadline is None or not still_missing_404:
                 break
             now_ts = utc_now()
             rem_s = (poll_deadline - now_ts).total_seconds()
-            if rem_s <= 30.0:
+            if rem_s <= 120.0:
                 break
-            sleep_s = min(float(poll_interval_s), max(5.0, rem_s - 30.0))
+            sleep_s = min(float(poll_interval_s), rem_s - 120.0)
             time.sleep(sleep_s)
     finally:
         sess.close()

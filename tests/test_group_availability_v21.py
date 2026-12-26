@@ -125,6 +125,9 @@ def test_shadow_arrivals_follow_actual_temperature_wind_aux_and_extrema_inputs()
     for model in ("noaa_gfs", "ecmwf_aifs_single", "ecmwf_ifs_hres"):
         for lead in (6, 12, 18, 24):
             row = _wave(model=model, lead=lead, forecast_t2m_c=2.0, fc_wind_ms=4.0)
+            # This mixed v2.1 frame declares group timestamps on every row.
+            row.update(stamp("t2m", EARLY))
+            row.update(stamp("wind", EARLY))
             if model == "noaa_gfs":
                 row.update(fc_rh_pct=55.0, fc_cloud_pct=40.0, fc_tmax_c=8, fc_tmin_c=-2, fc_extrema_window_hours=6)
                 row.update(stamp("extrema", CUT if lead == 12 else EARLY))
@@ -175,3 +178,64 @@ def test_cli_nonempty_missing_and_empty_chain(tmp_path: Path):
         assert cli.main(args) == 0
         assert cli.main([*args, "--require-nonempty"]) != 0
         ledger.touch()
+
+
+@pytest.mark.parametrize("key", ["wind_first_seen_utc", "wind_upstream_lm_utc"])
+@pytest.mark.parametrize("other_present", [True, False])
+def test_explicit_nat_is_not_legacy_absence(key, other_present):
+    from path_clite_v2.schemas import recompute_effective_avail_and_tier
+
+    other = "wind_first_seen_utc" if key.endswith("lm_utc") else "wind_upstream_lm_utc"
+    row = _wave(forecast_t2m_c=2.0, fc_wind_ms=9.75, **{key: pd.NaT})
+    if other_present:
+        row[other] = EARLY
+    for normalize in (recompute_effective_avail_and_tier, normalize_live_forecasts_v2_df):
+        data = normalize(pd.DataFrame([row]))
+        assert pd.isna(data[key].iat[0]) and pd.notna(data[other].iat[0])
+        assert pd.isna(data.wind_effective_avail_utc.iat[0])
+        assert data.wind_availability_tier.iat[0] == "live_late_catchup"
+        for mode in (STRICT, RETRO):
+            gated = apply_cutoff_gate(data, INIT, "fast", mode).admitted_df
+            assert gated.forecast_t2m_c.tolist() == [2.0]
+            if mode == RETRO and key == "wind_first_seen_utc":
+                assert gated.fc_wind_ms.tolist() == [9.75]
+            else:
+                assert gated.fc_wind_ms.isna().all()
+    # Presence is a property of the input schema, even for mixed row dictionaries.
+    mixed = normalize_live_forecasts_v2_df(pd.DataFrame([_wave(fc_wind_ms=9.75), {**row, key: EARLY}]))
+    assert pd.isna(mixed[key].iat[0]) and mixed[key].iat[1] == EARLY
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_upsert_wind_arrival_follows_donor_even_when_unknown(tmp_path, missing):
+    dest = tmp_path / "live.parquet"
+    old, _ = upsert_live_forecasts_v2(pd.DataFrame([_wave(forecast_t2m_c=2.0)]), dest)
+    assert old.wind_first_seen_utc.isna().all()
+    donor = _wave(LATE, fc_wind_ms=9.75, wind_first_seen_utc=pd.NaT if missing else LATE, wind_upstream_lm_utc=CUT)
+    upsert_live_forecasts_v2(pd.DataFrame([donor]), dest)
+    data = pd.read_parquet(dest)
+    assert data.fc_wind_ms.tolist() == [9.75] and data.wall_clock_first_seen_utc.iat[0] == EARLY
+    if missing:
+        assert pd.isna(data.wind_first_seen_utc.iat[0]) and pd.isna(data.wind_effective_avail_utc.iat[0])
+    else:
+        assert data.wind_first_seen_utc.iat[0] == data.wind_effective_avail_utc.iat[0] == LATE
+    assert apply_cutoff_gate(data, INIT, "fast", STRICT).admitted_df.fc_wind_ms.isna().all()
+    assert apply_cutoff_gate(data, INIT, "full", STRICT).admitted_df.fc_wind_ms.isna().all() == missing
+
+
+@pytest.mark.parametrize("model,stride", [("ecmwf_ifs_hres", 3), ("noaa_gfs", 6), ("dwd_mosmix_l", 12), ("noaa_gfs", 24)])
+@pytest.mark.parametrize("window", [np.nan, np.inf, 6.01])
+def test_missing_or_invalid_native_window_cannot_certify_24h(model, stride, window):
+    fields = {"fc_tmax_c": 9, "fc_tmin_c": -2} if stride < 24 else {"fc_tmax_24h_c": 9, "fc_tmin_24h_c": -2}
+    rows = [_wave(model=model, lead=h, forecast_t2m_c=np.nan, fc_extrema_window_hours=window, **fields)
+            for h in range(stride, 25, stride)]
+    data = normalize_live_forecasts_v2_df(pd.DataFrame(rows))
+    assert aggregate_24h_forecast_extrema(data, target_leads=[24]).empty
+    if stride == 6:
+        data["forecast_t2m_c"] = [3., 1., 5., 4.]
+        result = aggregate_24h_forecast_extrema(data, target_leads=[24])
+        assert result.extrema_method.tolist() == ["discrete_6h_t2m_maxmin"]
+        assert result.fc_tmax_24h_c.tolist() == [5.] and result.fc_tmin_24h_c.tolist() == [1.]
+        data.loc[1:, "fc_extrema_window_hours"] = 6
+        assert aggregate_24h_forecast_extrema(data, target_leads=[24]).extrema_method.tolist() == ["discrete_6h_t2m_maxmin"]
+

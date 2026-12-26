@@ -558,7 +558,7 @@ def parse_awc_metar_json_v2(
 
 
 def merge_live_obs_v2(existing_df: pd.DataFrame, incoming_df: pd.DataFrame) -> pd.DataFrame:
-    """Merge observation frames strictly on `(station_id, valid_time_utc)` with source precedence & earliest `obs_first_seen_utc`."""
+    """Preserve first receipt only for the same source, measurements and QC."""
     old = normalize_live_obs_v2_df(existing_df)
     inc = normalize_live_obs_v2_df(incoming_df)
     if len(old) == 0 and len(inc) == 0:
@@ -575,8 +575,7 @@ def merge_live_obs_v2(existing_df: pd.DataFrame, incoming_df: pd.DataFrame) -> p
     comb["_has_ext"] = comb["obs_tmax_24h_c"].notna().astype(np.int8)
     comb["_fs_ns"] = comb["obs_first_seen_utc"].astype("int64")
 
-    # Preserve earliest obs_first_seen_utc and any archival reconciliation values across merges
-    earliest_fs = comb.groupby(pk, sort=False)["obs_first_seen_utc"].min()
+    # Archival reconciliation is independent of the primary observation.
     rec_rows = comb[comb["obs_reconciled_ghcnh_c"].notna()]
     rec_map = rec_rows.drop_duplicates(subset=pk, keep="last").set_index(pk)[
         ["obs_reconciled_ghcnh_c", "obs_reconciled_source", "obs_reconciled_utc"]
@@ -587,10 +586,34 @@ def merge_live_obs_v2(existing_df: pd.DataFrame, incoming_df: pd.DataFrame) -> p
         ascending=[True, True, True, False, True],
         kind="mergesort",
     )
-    dedup = comb.drop_duplicates(subset=pk, keep="first").copy()
+    # Within one source and completeness rank, a correction supersedes the
+    # previous version. Retain all replays of the current values, in the
+    # original priority / extrema / earliest receipt order.
+    version_key = [*pk, "obs_source_primary", "_has_ext"]
+    repeated = comb.duplicated(version_key, keep=False)
+    if repeated.any():
+        candidates = comb.loc[repeated]
+        latest = candidates.drop_duplicates(version_key, keep="last").set_index(version_key)
+        reference = latest.reindex(pd.MultiIndex.from_frame(candidates[version_key]))
+        reference.index = candidates.index
+        same = np.ones(len(candidates), dtype=bool)
+        for col in ("obs_t2m_c", "obs_wind_ms", "obs_tmax_24h_c", "obs_tmin_24h_c",
+                    "obs_dpt_c", "obs_station_pressure_hpa"):
+            same &= np.isclose(
+                candidates[col].to_numpy(dtype=float, na_value=np.nan),
+                reference[col].to_numpy(dtype=float, na_value=np.nan),
+                atol=1e-9, rtol=0, equal_nan=True,
+            )
+        for col in ("obs_quality_flag", "obs_extrema_qc_flag"):
+            a, b = candidates[col], reference[col]
+            same &= (a.eq(b) | (a.isna() & b.isna())).fillna(False).to_numpy(dtype=bool)
+        keep = ~repeated
+        keep.loc[repeated] = same
+        comb = comb.loc[keep]
 
+    # The first matching candidate has the minimum first-seen timestamp.
+    dedup = comb.drop_duplicates(subset=pk, keep="first").copy()
     pk_idx = pd.MultiIndex.from_frame(dedup[pk])
-    dedup["obs_first_seen_utc"] = earliest_fs.reindex(pk_idx).to_numpy()
 
     if rec_map is not None and len(rec_map) > 0:
         reidx_rec = rec_map.reindex(pk_idx)

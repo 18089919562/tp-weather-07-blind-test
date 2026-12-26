@@ -140,6 +140,7 @@ def _make_live_fc_row(
     is_spread: bool = False,
     fc_tmax_c: float = np.nan,
     fc_tmin_c: float = np.nan,
+    fc_extrema_window_hours: int | None = None,
 ) -> dict[str, Any]:
     init_ts = to_utc_ns(init_utc)
     vts = pd.Timestamp(init_ts + pd.Timedelta(hours=lead_h)).as_unit("ns")
@@ -162,6 +163,7 @@ def _make_live_fc_row(
         "forecast_t2m_c": t2m_c if missing_reason == "ok" else np.nan,
         "fc_tmax_c": fc_tmax_c,
         "fc_tmin_c": fc_tmin_c,
+        "fc_extrema_window_hours": fc_extrema_window_hours,
         "fc_wind_ms": max(0.0, wind_raw_ms) if (not is_spread and np.isfinite(wind_raw_ms)) else wind_raw_ms,
         "fc_wind_raw_ms": wind_raw_ms,
         "fc_rh_pct": 55.0 if model_name == "noaa_gfs" else np.nan,
@@ -776,13 +778,13 @@ def test_forecast_24h_extrema_mosmix_ifs_f168_and_strict_aifs() -> None:
     init = "2026-12-25T00:00:00Z"
     rows = [
         # MOSMIX 12h blocks at L=12 (-2.65/-10.0) and L=24 (+4.00/-6.0) -> 24h max=+4.0, min=-10.0
-        _make_live_fc_row(model_name="dwd_mosmix_l", init_utc=init, lead_h=12, fc_tmax_c=-2.65, fc_tmin_c=-10.0),
-        _make_live_fc_row(model_name="dwd_mosmix_l", init_utc=init, lead_h=24, fc_tmax_c=4.0, fc_tmin_c=-6.0),
+        _make_live_fc_row(model_name="dwd_mosmix_l", init_utc=init, lead_h=12, fc_extrema_window_hours=12, fc_tmax_c=-2.65, fc_tmin_c=-10.0),
+        _make_live_fc_row(model_name="dwd_mosmix_l", init_utc=init, lead_h=24, fc_extrema_window_hours=12, fc_tmax_c=4.0, fc_tmin_c=-6.0),
         # IFS 0p1 at L=168 (mx2t6/mn2t6 over 150, 156, 162, 168) -> native_6h_agg_24h
-        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=150, fc_tmax_c=5.0, fc_tmin_c=-8.0),
-        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=156, fc_tmax_c=11.5, fc_tmin_c=-4.0),
-        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=162, fc_tmax_c=8.0, fc_tmin_c=-7.0),
-        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=168, fc_tmax_c=2.0, fc_tmin_c=-12.5),
+        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=150, fc_extrema_window_hours=6, fc_tmax_c=5.0, fc_tmin_c=-8.0),
+        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=156, fc_extrema_window_hours=6, fc_tmax_c=11.5, fc_tmin_c=-4.0),
+        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=162, fc_extrema_window_hours=6, fc_tmax_c=8.0, fc_tmin_c=-7.0),
+        _make_live_fc_row(model_name="ecmwf_ifs_0p1_hres", init_utc=init, lead_h=168, fc_extrema_window_hours=6, fc_tmax_c=2.0, fc_tmin_c=-12.5),
         # AIFS complete 4 steps for L=24 (6,12,18,24) -> emitted as discrete_6h_t2m_maxmin
         _make_live_fc_row(model_name="ecmwf_aifs_single", init_utc=init, lead_h=6, t2m_c=9.0),
         _make_live_fc_row(model_name="ecmwf_aifs_single", init_utc=init, lead_h=12, t2m_c=4.0),
@@ -967,10 +969,17 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     for mandated, action in seals.items():
         assert mandated in cron_set, f"Missing mandated sealing cron {mandated!r}"
         assert re.search(rf'"{re.escape(mandated)}"\)\s+ACTION="{action}"', raw)
-    # Verify empirically aligned MOSMIX (22:22/10:22 w/ polling), pre-Fast (04:10/16:10), and wave4 (08:25/20:25) crons
+    concurrency = " ".join(raw.split("concurrency:", 1)[1].split("env:", 1)[0].split())
+    for cron in seals:
+        assert f"github.event.schedule == '{cron}'" in concurrency
+    assert "startsWith(github.event.inputs.action, 'seal-')) && 'seal'" in concurrency
+    assert "github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || 'harvest'" in concurrency
+    assert "cancel-in-progress: false" in concurrency
+    assert re.search(r'"35 22 \* \* \*"\|"35 10 \* \* \*"\)\s+ACTION="harvest-mosmix"', raw)
+    # Verify MOSMIX 35 minutes after each full seal and pre-cutoff waves.
     for aligned in (
-        "22 22 * * *",
-        "22 10 * * *",
+        "35 22 * * *",
+        "35 10 * * *",
         "20 3 * * *",
         "10 4 * * *",
         "45 6 * * *",
@@ -1009,7 +1018,7 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     for c in cron_set:
         assert f'"{c}"' in raw, f"Cron {c!r} missing from case \"$CRON\" dispatcher"
 
-    # Verify MOSMIX bounded polling, unified pre-Fast 95m poll across all 4 Fast models, standalone wave1b/wave2 compatibility, wave4 95m poll, and CMA GRAPES
+    # Verify MOSMIX bounded polling, unified pre-Fast 80m poll across all 4 Fast models, standalone wave1b/wave2 compatibility, wave4 80m poll, and CMA GRAPES
     assert "harvest-pre-fast" in raw
     assert "harvest-wave1b" in raw
     assert "harvest-wave2" in raw
@@ -1019,10 +1028,11 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     assert pre_fast_m is not None, "Missing harvest-pre-fast case arm in workflow YAML"
     pre_fast_body = pre_fast_m.group(1)
     assert "--models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single" in pre_fast_body
-    assert "--poll-until-utc fast --max-poll-minutes 95 --poll-interval-s 90" in pre_fast_body
+    assert "--poll-until-utc fast --max-poll-minutes 80 --poll-interval-s 90" in pre_fast_body
     assert "--max-poll-minutes 45" not in pre_fast_body
     assert "--models noaa_gfs,noaa_gefs_avg,noaa_aigfs" in raw and "--max-poll-minutes 50" in raw
-    assert "--models wave4" in raw and "--max-poll-minutes 95" in raw
+    wave4_body = raw.split("harvest-wave4)", 1)[1].split(";;", 1)[0]
+    assert "--models wave4" in wave4_body and "--poll-until-utc full --max-poll-minutes 80" in wave4_body
     assert "--models ecmwf_ifs_hres,cma_grapes_global" in raw
     assert "cma_grapes_global" in WAVE_MODEL_GROUPS["wave3b"]
     assert "cma_grapes_global" in WAVE_MODEL_GROUPS["wave4"]
@@ -1034,7 +1044,9 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     gate_cmd = "python -m path_clite_v2.cli verify-ledger --require-nonempty"
     gate = raw.split("Hard Gate — Verify Cryptographic Hash-Chain Ledger Before Commit", 1)[1].split("- name:", 1)[0]
     assert gate_cmd in gate and "if: always()" in gate
-    retry = raw.split("git pull --rebase origin blind-test-ledger", 1)[1].split("done", 1)[0]
+    retry_loop = raw.split("for attempt in 1 2 3 4 5; do", 1)[1].split("done", 1)[0]
+    before, retry = retry_loop.split("git pull --rebase origin blind-test-ledger", 1)
+    assert "sleep $((attempt * 3))" in before
     assert gate_cmd in retry
     assert "pip install -r requirements.txt" in raw
     assert "libeccodes0 libgomp1" in raw
@@ -1147,11 +1159,16 @@ def test_production_m5_artifacts_contract_and_ledger_integrity() -> None:
     days = {
         to_utc_ns(e["cycle_utc"]).date().isoformat()
         for e in lv.entries[:n_verified] if e["cutoff_mode"] == "prospective_strict" and e["snapshot_rows"] > 0
+        and to_utc_ns(cal_aud["target_8_week_start_utc"]) <= to_utc_ns(e["cycle_utc"]) <= to_utc_ns(ver_json["obs_cutoff_utc"])
     }
     assert cal_aud["prospective_nonempty_dates"] == sorted(days)
     assert cal_aud["n_prospective_days"] == cal_aud["n_prospective_nonempty_days"] == len(days)
     elapsed = to_utc_ns(ver_json["obs_cutoff_utc"]) >= to_utc_ns(cal_aud["planned_target_window_end_utc"])
-    assert cal_aud["eight_week_window_complete"] == (elapsed and len(days) >= 56)
+    verified = cal_aud["prospective_verified_dates"]
+    assert verified == sorted(set(verified)) and set(verified) <= days
+    assert len(verified) == cal_aud["n_prospective_verified_days"]
+    complete = elapsed and len(days) >= 56 and len(verified) >= 56 and ver_json["total_scored_strata_rows"] > 0
+    assert cal_aud["eight_week_window_complete"] == cal_aud["scientific_verification_complete"] == complete
     scores = pd.read_csv(paths.verification_dir / "live_verification_scores.csv")
     assert len(scores) == ver_json["total_scored_strata_rows"] > 0
     short = scores.loc[scores["n_weeks"] < 2]
@@ -1554,6 +1571,7 @@ def test_ifs_0p1_extrema_usable_on_full_and_corrupt_grib2_resilience() -> None:
             upstream_lm="2026-12-25T09:35:00Z",
             first_seen="2026-12-25T09:40:00Z",
             t2m_c=1.0,
+            fc_extrema_window_hours=3,
             fc_tmax_c=6.0 + (s % 5),
             fc_tmin_c=-5.0 - (s % 3),
         )
@@ -2293,3 +2311,55 @@ def test_regression_m6_spec_ruling_l7_fail_closed_enforcement(tmp_path: Path) ->
         ver_e = verify_ledger_chain(bad_e / "ledger_chain.jsonl", base_dir=bad_e, verify_parquet_contents=True)
         assert ver_e.valid is False
         assert any("L7" in v for v in ver_e.violations)
+
+
+@pytest.mark.parametrize("start,verified_days", [
+    ("2023-01-01", 0), ("2027-03-01", 0),
+    ("2026-12-25", 0), ("2026-12-25", 54), ("2026-12-25", 56),
+])
+def test_round2_calendar_rejects_out_of_window_or_unverified_days(tmp_path, start, verified_days):
+    from path_clite_v2.ledger import LedgerVerificationResult
+
+    paths = resolve_paths(artifacts_dir=tmp_path)
+    cutoff = to_utc_ns("2027-02-20T00:00:00Z")
+    cycles = pd.date_range(start, periods=56, tz="UTC")
+    entries, obs = [], []
+    for i, cycle in enumerate(cycles):
+        name = f"synthetic-{i}.parquet"
+        row = _make_shadow_row(
+            init_utc=cycle, issued_utc=cycle + pd.Timedelta("5h50m"), max_input_avail=cycle + pd.Timedelta("5h40m"),
+        )
+        pd.DataFrame([row]).to_parquet(tmp_path / name, index=False)
+        entries.append({
+            "cycle_utc": cycle, "cutoff_mode": "prospective_strict", "snapshot_rows": 1, "snapshot_relpath": name,
+        })
+        if verified_days:
+            # The last two records in the incomplete case have a missing target
+            # (despite valid wind) and an observation received after the cutoff.
+            obs.append({
+                "station_id": row["station_id"], "valid_time_utc": row["forecast_valid_time_utc"],
+                "obs_t2m_c": np.nan if i == verified_days else 2.0, "obs_wind_ms": 3.0,
+                "obs_tmax_24h_c": np.nan, "obs_tmin_24h_c": np.nan,
+                "obs_first_seen_utc": cutoff if i <= verified_days else cutoff + pd.Timedelta("1ns"),
+            })
+
+    if obs:
+        pd.DataFrame(obs).to_parquet(paths.live_obs_path, index=False)
+    verified = LedgerVerificationResult(True, "synthetic", 56, None, entries=entries)
+    with patch("path_clite_v2.live_verification.verify_ledger_chain", return_value=verified):
+        scores, summary = verify_live_blind_test(paths=paths, obs_cutoff_utc=cutoff, bootstrap_draws=10)
+    audit = summary["calendar_coverage_audit"]
+    in_window = start == "2026-12-25"
+    dates = cycles.strftime("%Y-%m-%d").tolist() if in_window else []
+    assert audit["calendar_window_elapsed"] is True
+    assert audit["n_prospective_out_of_window_entries"] == (0 if in_window else 56)
+    assert audit["prospective_nonempty_dates"] == audit["prospective_dates"] == dates
+    assert audit["n_prospective_nonempty_days"] == audit["n_prospective_days"] == len(dates)
+    assert (audit["n_prospective_iso_weeks"] > 0) == in_window
+    assert audit["deployment_coverage_complete"] == in_window
+    assert audit["n_prospective_verified_days"] == verified_days
+    assert audit["prospective_verified_dates"] == dates[:verified_days]
+    assert len(scores) == summary["total_scored_strata_rows"]
+    assert scores.empty == (verified_days == 0)
+    assert audit["scientific_verification_complete"] == audit["eight_week_window_complete"] == (verified_days == 56)
+

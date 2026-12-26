@@ -33,7 +33,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Final, Mapping, Sequence
+from typing import Any, Final, Iterable, Mapping, Sequence
 
 import eccodes
 import numpy as np
@@ -168,6 +168,61 @@ UNIFIED_FORECAST_COLUMNS: Final[tuple[str, ...]] = (
     "source",
     "source_url",
 )
+
+_GROUPS = ("t2m", "wind", "extrema", "aux")
+GROUP_PROVENANCE_COLUMNS: Final[tuple[str, ...]] = tuple(
+    f"{group}_{suffix}"
+    for group in _GROUPS
+    for suffix in ("upstream_lm_utc", "first_seen_utc", "effective_avail_utc", "availability_tier")
+)
+PayloadArrival = tuple[pd.Timestamp, pd.Timestamp]
+
+
+def latest_payload_arrival(arrivals: Iterable[PayloadArrival]) -> PayloadArrival:
+    """A group is only as early as its last input. Unknown times stay unknown."""
+    items = list(arrivals)
+    if not items:
+        return pd.NaT, pd.NaT
+    lms, seens = zip(*items)
+    return (
+        max(lms) if all(pd.notna(t) for t in lms) else pd.NaT,
+        max(seens) if all(pd.notna(t) for t in seens) else pd.NaT,
+    )
+
+
+def payload_group_arrivals(times: Mapping[str, PayloadArrival]) -> dict[str, PayloadArrival]:
+    """Group decoded parameters, requiring both vector components for wind."""
+    def latest(*keys: str) -> PayloadArrival:
+        return latest_payload_arrival(times[k] for k in keys if k in times)
+
+    return {
+        "t2m": latest("2t"),
+        "wind": latest("10u", "10v") if "10u" in times and "10v" in times else (pd.NaT, pd.NaT),
+        "extrema": latest("tmax", "tmin", "mx2t3", "mn2t3", "mx2t6", "mn2t6"),
+        "aux": latest("2d", "rh", "tcc", "sp"),
+    }
+
+
+def group_timestamp_columns(arrivals: Mapping[str, PayloadArrival]) -> dict[str, pd.Timestamp]:
+    stamps = {}
+    for group in _GROUPS:
+        lm, seen = arrivals.get(group, (pd.NaT, pd.NaT))
+        stamps[f"{group}_upstream_lm_utc"] = lm
+        stamps[f"{group}_first_seen_utc"] = seen
+    return stamps
+
+
+def _single_payload_groups(row: Mapping[str, Any]) -> dict[str, PayloadArrival]:
+    """MOSMIX, Open-Meteo DEM and individual NAEFS stats each use one response."""
+    arrival = row["upstream_last_modified_utc"], row["wall_clock_first_seen_utc"]
+    fields = {
+        "t2m": ("forecast_t2m_c", "fc_t2m_spread_c"),
+        "wind": ("fc_wind_ms", "fc_wind_raw_ms", "fc_u10_ms", "fc_v10_ms", "fc_wind_err_est_ms", "fc_wind_dir_deg"),
+        "extrema": ("fc_tmax_c", "fc_tmin_c"),
+        "aux": ("fc_dpt_c", "fc_rh_pct", "fc_cloud_pct", "fc_sp_hpa"),
+    }
+    return {g: arrival for g, cols in fields.items() if any(pd.notna(row.get(c)) for c in cols)}
+
 
 _TS_COLS: Final[tuple[str, ...]] = (
     "forecast_init_time_utc",
@@ -387,6 +442,9 @@ def normalize_unified_forecast_df(rows_or_df: list[dict[str, Any]] | pd.DataFram
         prior_audit = rows_or_df.attrs.get("wind_clamp_audit")
         if len(rows_or_df) == 0:
             out_empty = empty_unified_forecast_df()
+            for col in GROUP_PROVENANCE_COLUMNS:
+                if col in rows_or_df:
+                    out_empty[col] = pd.Series(dtype="datetime64[ns, UTC]" if col.endswith("_utc") else object)
             if prior_audit is not None:
                 out_empty.attrs["wind_clamp_audit"] = merge_wind_clamp_audits([prior_audit])
             return out_empty
@@ -411,7 +469,13 @@ def normalize_unified_forecast_df(rows_or_df: list[dict[str, Any]] | pd.DataFram
             else:
                 df[col] = np.nan
 
-    df = df.loc[:, list(UNIFIED_FORECAST_COLUMNS)].copy()
+    optional = [col for col in GROUP_PROVENANCE_COLUMNS if col in df]
+    df = df.loc[:, [*UNIFIED_FORECAST_COLUMNS, *optional]].copy()
+    for col in optional:
+        if col.endswith("_utc"):
+            df[col] = to_utc_ns(df[col])
+        else:
+            df[col] = pd.Series([str(x) if pd.notna(x) else None for x in df[col]], index=df.index, dtype=object)
 
     for col in _TS_COLS:
         df[col] = to_utc_ns(df[col])
@@ -559,8 +623,10 @@ def _make_base_row(
     source: str,
     source_url: str,
     is_spread: bool = False,
+    group_arrivals: Mapping[str, PayloadArrival] | None = None,
 ) -> dict[str, Any]:
     return {
+        **group_timestamp_columns(group_arrivals or {}),
         "station_id": str(station_row["station_id"]),
         "model_name": model_name,
         "model_short": model_short,
@@ -1031,6 +1097,7 @@ def fetch_dwd_mosmix(
             r["mosmix_dist_km"] = round(dist_km, 3) if np.isfinite(dist_km) else np.nan
             r["mosmix_elev_diff_m"] = round(elev_diff, 2) if np.isfinite(elev_diff) else np.nan
             r["model_grid_elevation_m"] = pm_elev
+            r.update(group_timestamp_columns(_single_payload_groups(r)))
             rows.append(r)
 
     return normalize_unified_forecast_df(rows)
@@ -1248,15 +1315,14 @@ def fetch_naefs_bc(
 
     for lead_h in lead_list:
         vts = init_ts + pd.Timedelta(hours=lead_h)
-        # Collect companion quantile/spread arrays for enriching naefs_bc_geavg rows
-        spr_dec = by_key.get((lead_h, "gespr"), (None, None, ""))[1]
-        p10_dec = by_key.get((lead_h, "ge10pt"), (None, None, ""))[1]
-        p50_dec = by_key.get((lead_h, "ge50pt"), (None, None, ""))[1]
-        p90_dec = by_key.get((lead_h, "ge90pt"), (None, None, ""))[1]
-
+        stat_times = {
+            stat: (parse_http_last_modified(response.headers.get("Last-Modified")), response.wall_clock_seen_utc)
+            for stat in stat_list
+            for response, _, _ in [by_key[(lead_h, stat)]]
+        }
         for st in stat_list:
             rec, dec, reason = by_key[(lead_h, st)]
-            lm_ts = parse_http_last_modified(rec.headers.get("Last-Modified"))
+            lm_ts = stat_times[st][0]
             is_spr = st == "gespr"
 
             for i, (_, srow) in enumerate(stns.iterrows()):
@@ -1315,18 +1381,7 @@ def fetch_naefs_bc(
                         r["fc_sp_hpa"] = np.nan
                     else:
                         r["forecast_t2m_c"] = float(dec["2t"][i])
-                        if st == "geavg":
-                            if spr_dec is not None and "2t" in spr_dec:
-                                r["fc_t2m_spread_c"] = float(spr_dec["2t"][i])
-                            if spr_dec is not None and "10si" in spr_dec:
-                                r["fc_wind_err_est_ms"] = float(spr_dec["10si"][i])
-                            if p10_dec is not None and "2t" in p10_dec:
-                                r["fc_t2m_p10_c"] = float(p10_dec["2t"][i])
-                            if p50_dec is not None and "2t" in p50_dec:
-                                r["fc_t2m_p50_c"] = float(p50_dec["2t"][i])
-                            if p90_dec is not None and "2t" in p90_dec:
-                                r["fc_t2m_p90_c"] = float(p90_dec["2t"][i])
-                        elif st == "ge10pt" and "2t" in dec:
+                        if st == "ge10pt" and "2t" in dec:
                             r["fc_t2m_p10_c"] = float(dec["2t"][i])
                         elif st == "ge50pt" and "2t" in dec:
                             r["fc_t2m_p50_c"] = float(dec["2t"][i])
@@ -1344,6 +1399,30 @@ def fetch_naefs_bc(
                         r["fc_dpt_c"] = float(dec["2d"][i]) if "2d" in dec else np.nan
                         r["fc_rh_pct"] = float(dec["2r"][i]) if "2r" in dec else np.nan
                         r["fc_sp_hpa"] = float(dec["sp_hpa"][i]) if "sp_hpa" in dec else np.nan
+
+                    groups = _single_payload_groups(r)
+                    if st == "geavg":
+                        # Only finite station values actually copied affect this row.
+                        for stat, key, column, group in (
+                            ("gespr", "2t", "fc_t2m_spread_c", "t2m"),
+                            ("ge10pt", "2t", "fc_t2m_p10_c", "t2m"),
+                            ("ge50pt", "2t", "fc_t2m_p50_c", "t2m"),
+                            ("ge90pt", "2t", "fc_t2m_p90_c", "t2m"),
+                            ("gespr", "10si", "fc_wind_err_est_ms", "wind"),
+                        ):
+                            companion = by_key.get((lead_h, stat))
+                            if companion is None or companion[1] is None or key not in companion[1]:
+                                continue
+                            value = float(companion[1][key][i])
+                            if np.isfinite(value):
+                                r[column] = value
+                                arrival = stat_times[stat]
+                                groups[group] = latest_payload_arrival([groups[group], arrival]) if group in groups else arrival
+                        lm, seen = latest_payload_arrival(groups.values())
+                        r["upstream_last_modified_utc"] = lm
+                        r["wall_clock_first_seen_utc"] = seen
+                        r["availability_tier"] = classify_availability_tier(lm, seen, row_reason)
+                    r.update(group_timestamp_columns(groups))
                 rows.append(r)
 
     return normalize_unified_forecast_df(rows)
@@ -1459,6 +1538,36 @@ def _fetch_ecmwf_index_with_failover(
     return last_src, last_base, last_rec, None
 
 
+def ecmwf_payload_arrivals(
+    entries: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, PayloadArrival], PayloadArrival]:
+    """Collect all contributing chunks, pairing wind components within each member."""
+    wind_members = {
+        key: {str(e.get("number", "0")) for e in entries if e["param"] == key}
+        for key in ("10u", "10v")
+    }
+    paired = wind_members["10u"] & wind_members["10v"]
+    by_param: dict[str, list[PayloadArrival]] = {}
+    all_times = []
+    for entry in entries:
+        param = entry["param"]
+        arrival = entry.get("_chunk_lm_utc", pd.NaT), entry.get("_chunk_seen_utc", pd.NaT)
+        all_times.append(arrival)
+        if param in wind_members and str(entry.get("number", "0")) not in paired:
+            continue
+        by_param.setdefault(param, []).append(arrival)
+    times = {key: latest_payload_arrival(items) for key, items in by_param.items()}
+    return payload_group_arrivals(times), latest_payload_arrival(all_times)
+
+
+def _ecmwf_forecast_arrivals(
+    entries: Sequence[Mapping[str, Any]], failure_seen: pd.Timestamp,
+) -> tuple[dict[str, PayloadArrival], pd.Timestamp, pd.Timestamp]:
+    groups, all_chunks = ecmwf_payload_arrivals(entries)
+    lm, seen = groups["t2m"] if any(e["param"] == "2t" for e in entries) else all_chunks
+    return groups, lm, seen if entries else failure_seen
+
+
 def _fetch_ecmwf_entries_parallel(
     session: requests.Session,
     *,
@@ -1517,6 +1626,7 @@ def _fetch_ecmwf_entries_parallel(
                 last_reason = "decode_error"
                 continue
             try:
+                lm = parse_http_last_modified(rec.headers.get("Last-Modified"))
                 decoded_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
                 for entry in c_entries:
                     rel_off = int(entry["_offset"]) - c_start
@@ -1525,13 +1635,13 @@ def _fetch_ecmwf_entries_parallel(
                     if len(msg_slice) < 20 or msg_slice[:4] != b"GRIB":
                         raise ValueError("Corrupt or non-GRIB2 payload slice from ECMWF mirror")
                     vals, _meta = decode_regular_ll_grib2_message(msg_slice, slats, slons)
-                    decoded_pairs.append((entry, vals))
+                    stamped = dict(entry, _chunk_lm_utc=lm, _chunk_seen_utc=rec.wall_clock_seen_utc)
+                    decoded_pairs.append((stamped, vals))
             except Exception:
                 last_reason = "decode_error"
                 continue
             active_idx[0] = m_idx
             _ECMWF_STICKY_MIRROR_IDX = m_idx
-            lm = parse_http_last_modified(rec.headers.get("Last-Modified"))
             return decoded_pairs, lm, rec.wall_clock_seen_utc, "ok", grib_url
 
         assert last_rec is not None
@@ -1546,20 +1656,19 @@ def _fetch_ecmwf_entries_parallel(
 
     all_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
     lms: list[pd.Timestamp] = []
-    seens: list[pd.Timestamp] = []
+    seens = [result[2] for result in chunk_results]
     used_url = f"{ECMWF_MIRRORS[active_idx[0]][1]}/{rel_base}.grib2"
 
     for pairs, lm, seen, reason, url in chunk_results:
-        seens.append(seen)
         used_url = url
         if reason != "ok":
-            return [], pd.NaT, min(seens), reason, url
+            return [], pd.NaT, max(seens), reason, url
         if pd.notna(lm):
             lms.append(lm)
         all_pairs.extend(pairs)
 
-    lm_out = max(lms) if lms else pd.NaT
-    seen_out = min(seens) if seens else utc_now()
+    lm_out = max(lms) if lms and len(lms) == len(chunk_results) else pd.NaT
+    seen_out = max(seens) if seens else utc_now()
     return all_pairs, lm_out, seen_out, "ok", used_url
 
 
@@ -1713,7 +1822,7 @@ def fetch_ecmwf_ifs_0p1(
                         lead_h=lead_h,
                         valid_ts=vts,
                         upstream_lm=pd.NaT,
-                        first_seen=idx_rec.wall_clock_seen_utc,
+                        first_seen=done,
                         fetch_done=done,
                         missing_reason=row_reason,
                         source=src,
@@ -1735,8 +1844,7 @@ def fetch_ecmwf_ifs_0p1(
                     max_workers=workers,
                 )
                 src = _ecmwf_source_for_url(grib_url, fallback=src)
-                if pd.isna(lm_ts):
-                    lm_ts = parse_http_last_modified(idx_rec.headers.get("Last-Modified"))
+                groups, lm_ts, seen_ts = _ecmwf_forecast_arrivals([e for e, _ in pairs], seen_ts)
                 pdict = {str(e["param"]): vals for e, vals in pairs}
                 hres_ok = (reason == "ok") and ("2t" in pdict)
                 base_reason = "ok" if hres_ok else (reason if reason != "ok" else "decode_error")
@@ -1764,6 +1872,7 @@ def fetch_ecmwf_ifs_0p1(
                         valid_ts=vts,
                         upstream_lm=row_lm,
                         first_seen=seen_ts,
+                        group_arrivals=groups,
                         fetch_done=done,
                         missing_reason=row_reason,
                         source=src,
@@ -1809,7 +1918,7 @@ def fetch_ecmwf_ifs_0p1(
                             lead_h=lead_h,
                             valid_ts=vts,
                             upstream_lm=pd.NaT,
-                            first_seen=e_idx_rec.wall_clock_seen_utc,
+                            first_seen=done,
                             fetch_done=done,
                             missing_reason=row_reason,
                             source=e_src,
@@ -1835,8 +1944,7 @@ def fetch_ecmwf_ifs_0p1(
                         max_workers=workers,
                     )
                     e_src = _ecmwf_source_for_url(grib_url, fallback=e_src)
-                    if pd.isna(lm_ts):
-                        lm_ts = parse_http_last_modified(e_idx_rec.headers.get("Last-Modified"))
+                    groups, lm_ts, seen_ts = _ecmwf_forecast_arrivals([e for e, _ in pairs], seen_ts)
 
                     t2m_by_mem: dict[str, np.ndarray] = {}
                     u10_by_mem: dict[str, np.ndarray] = {}
@@ -1895,6 +2003,7 @@ def fetch_ecmwf_ifs_0p1(
                             valid_ts=vts,
                             upstream_lm=row_lm,
                             first_seen=seen_ts,
+                            group_arrivals=groups,
                             fetch_done=done,
                             missing_reason=row_reason,
                             source=e_src,
@@ -2034,8 +2143,8 @@ def fetch_ecmwf_aifs_ens(
             v10_mems: dict[str, np.ndarray] = {}
 
             cf_ok = False
-            cf_lm = pd.NaT
-            cf_seen = cf_idx_rec.wall_clock_seen_utc
+            cf_chunks: list[dict[str, Any]] = []
+            cf_seen = utc_now()
             cf_url = cf_idx_rec.url
             cf_reason = cf_idx_rec.error_reason if cf_idx_rec.error_reason != "ok" else ("ok" if cf_entries else "decode_error")
 
@@ -2057,11 +2166,7 @@ def fetch_ecmwf_aifs_ens(
                 cf_seen = seen_ts
                 if reason == "ok":
                     cf_ok = True
-                    cf_lm = (
-                        lm_ts
-                        if pd.notna(lm_ts)
-                        else parse_http_last_modified(cf_idx_rec.headers.get("Last-Modified"))
-                    )
+                    cf_chunks = [entry for entry, _ in pairs]
                     for entry, vals in pairs:
                         p = str(entry["param"])
                         if p == "2t":
@@ -2072,8 +2177,8 @@ def fetch_ecmwf_aifs_ens(
                             v10_mems["cf"] = vals
 
             pf_ok = False
-            pf_lm = pd.NaT
-            pf_seen = pf_idx_rec.wall_clock_seen_utc
+            pf_chunks: list[dict[str, Any]] = []
+            pf_seen = utc_now()
             pf_url = pf_idx_rec.url
             pf_reason = pf_idx_rec.error_reason if pf_idx_rec.error_reason != "ok" else ("ok" if pf_entries else "decode_error")
 
@@ -2099,11 +2204,7 @@ def fetch_ecmwf_aifs_ens(
                 pf_seen = seen_ts
                 if reason == "ok":
                     pf_ok = True
-                    pf_lm = (
-                        lm_ts
-                        if pd.notna(lm_ts)
-                        else parse_http_last_modified(pf_idx_rec.headers.get("Last-Modified"))
-                    )
+                    pf_chunks = [entry for entry, _ in pairs]
                     for entry, vals in pairs:
                         num = f"pf_{entry.get('number', '0')}"
                         p = str(entry["param"])
@@ -2116,6 +2217,7 @@ def fetch_ecmwf_aifs_ens(
 
             done = utc_now()
             # Emit control member `ecmwf_aifs_ens_cf` (strictly require decoded `2t`; never stamp "ok" with NaN!)
+            cf_groups, cf_lm, cf_seen = _ecmwf_forecast_arrivals(cf_chunks, cf_seen)
             cf_has_2t = cf_ok and ("cf" in t2m_mems)
             cf_base_reason = "ok" if cf_has_2t else ("decode_error" if cf_reason == "ok" else cf_reason)
             for i, (_, srow) in enumerate(stns.iterrows()):
@@ -2141,6 +2243,7 @@ def fetch_ecmwf_aifs_ens(
                     valid_ts=vts,
                     upstream_lm=row_lm,
                     first_seen=cf_seen,
+                    group_arrivals=cf_groups,
                     fetch_done=done,
                     missing_reason=row_reason,
                     source=cf_src,
@@ -2172,20 +2275,9 @@ def fetch_ecmwf_aifs_ens(
             else:
                 ens_base_reason = "decode_error"
             pf_has_2t = pf_ok and any(k.startswith("pf_") for k in t2m_mems)
-            ens_lms = [
-                t
-                for contributed, t in ((cf_has_2t, cf_lm), (pf_has_2t, pf_lm))
-                if contributed and pd.notna(t)
-            ]
-            ens_lm = max(ens_lms) if ens_lms else pd.NaT
-            if cf_has_2t and pf_has_2t:
-                ens_seen = min(cf_seen, pf_seen)
-            elif pf_has_2t:
-                ens_seen = pf_seen
-            elif cf_has_2t:
-                ens_seen = cf_seen
-            else:
-                ens_seen = min(cf_seen, pf_seen)
+            # Distinguish the control member from perturbed member number zero.
+            ens_chunks = [dict(entry, number="cf") for entry in cf_chunks] + pf_chunks
+            ens_groups, ens_lm, ens_seen = _ecmwf_forecast_arrivals(ens_chunks, max(cf_seen, pf_seen))
             ens_src = pf_src if pf_has_2t else (cf_src if cf_has_2t else (pf_src if pf_ok else cf_src))
             ens_url = pf_url if pf_has_2t else (cf_url if cf_has_2t else (pf_url if pf_ok else cf_url))
 
@@ -2229,6 +2321,7 @@ def fetch_ecmwf_aifs_ens(
                     valid_ts=vts,
                     upstream_lm=row_lm,
                     first_seen=ens_seen,
+                    group_arrivals=ens_groups,
                     fetch_done=done,
                     missing_reason=row_reason,
                     source=ens_src,
@@ -2346,6 +2439,7 @@ def parse_open_meteo_single_runs_json(
                 r["fc_wind_ms"] = w_val
                 r["fc_wind_raw_ms"] = w_val
                 r["dem_elevation_m"] = dem_elev
+                r.update(group_timestamp_columns(_single_payload_groups(r)))
                 r["n_members"] = 1
                 rows.append(r)
 
@@ -2469,6 +2563,7 @@ def _fetch_open_meteo_prev_runs_fallback(
                 r["fc_wind_ms"] = w_val
                 r["fc_wind_raw_ms"] = w_val
                 r["dem_elevation_m"] = dem_elev
+                r.update(group_timestamp_columns(_single_payload_groups(r)))
                 r["n_members"] = 1
                 rows.append(r)
         return rows
@@ -2809,7 +2904,7 @@ def _fetch_raw_ecmwf_0p25(
                         lead_h=int(lead_h),
                         valid_ts=vts,
                         upstream_lm=pd.NaT,
-                        first_seen=idx_rec.wall_clock_seen_utc,
+                        first_seen=done,
                         fetch_done=done,
                         missing_reason=row_reason,
                         source=src,
@@ -2829,8 +2924,7 @@ def _fetch_raw_ecmwf_0p25(
             max_workers=max_workers,
         )
         src = _ecmwf_source_for_url(grib_url, fallback=src)
-        if pd.isna(lm_ts):
-            lm_ts = parse_http_last_modified(idx_rec.headers.get("Last-Modified"))
+        groups, lm_ts, seen_ts = _ecmwf_forecast_arrivals([e for e, _ in pairs], seen_ts)
         pdict = {str(e["param"]): vals for e, vals in pairs}
         raw_ok = (reason == "ok") and ("2t" in pdict)
         base_reason = "ok" if raw_ok else (reason if reason != "ok" else "decode_error")
@@ -2859,6 +2953,7 @@ def _fetch_raw_ecmwf_0p25(
                 valid_ts=vts,
                 upstream_lm=row_lm,
                 first_seen=seen_ts,
+                group_arrivals=groups,
                 fetch_done=done,
                 missing_reason=row_reason,
                 source=src,
@@ -3018,7 +3113,7 @@ def _fetch_raw_noaa_idx_model(
                         lead_h=int(lead_h),
                         valid_ts=vts,
                         upstream_lm=pd.NaT,
-                        first_seen=idx_rec.wall_clock_seen_utc,
+                        first_seen=done,
                         fetch_done=done,
                         missing_reason=row_reason,
                         source=used_src,
@@ -3099,19 +3194,16 @@ def _fetch_raw_noaa_idx_model(
                 var_results = list(ex.map(_fetch_var, matched_specs))
 
         decoded: dict[str, np.ndarray] = {}
-        lms: list[pd.Timestamp] = []
-        seens: list[pd.Timestamp] = [idx_rec.wall_clock_seen_utc]
+        times: dict[str, PayloadArrival] = {}
         req_reason = "ok"
         grib_src = used_src
         grib_url = f"{used_base}/{rel_grib}"
         for key, req, vals, lm, seen, reason, m_src, m_url in var_results:
-            seens.append(seen)
             if reason == "ok" and vals is not None:
                 decoded[key] = vals
+                times[key] = lm, seen
                 if key == "2t":
                     grib_src, grib_url = m_src, m_url
-                if pd.notna(lm):
-                    lms.append(lm)
             elif req:
                 req_reason = reason
                 grib_src, grib_url = m_src, m_url
@@ -3119,9 +3211,9 @@ def _fetch_raw_noaa_idx_model(
         if "2t" not in decoded and req_reason == "ok":
             req_reason = "decode_error"
 
-        lm_out = max(lms) if lms else parse_http_last_modified(idx_rec.headers.get("Last-Modified"))
-        seen_out = min(seens)
         done = utc_now()
+        groups = payload_group_arrivals(times)
+        lm_out, seen_out = times.get("2t", (pd.NaT, max((t[1] for t in times.values()), default=done)))
 
         tcc_pct = decoded.get("tcc")
 
@@ -3148,6 +3240,7 @@ def _fetch_raw_noaa_idx_model(
                 valid_ts=vts,
                 upstream_lm=row_lm,
                 first_seen=seen_out,
+                group_arrivals=groups,
                 fetch_done=done,
                 missing_reason=row_reason,
                 source=grib_src,
