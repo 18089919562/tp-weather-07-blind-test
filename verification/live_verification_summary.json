@@ -1,10 +1,10 @@
 {
   "schema_version": "path_clite_v2_live_verification_v1",
-  "generated_utc": "2026-12-26T14:38:07Z",
-  "obs_cutoff_utc": "2026-12-26T14:38:01Z",
+  "generated_utc": "2026-12-26T14:49:01Z",
+  "obs_cutoff_utc": "2026-12-26T14:49:00Z",
   "ledger_verification": {
     "valid": true,
-    "ledger_path": "/home/antigravity/tp_weather_path_clite_v21/artifacts/path_clite_v2/ledger_chain.jsonl",
+    "ledger_path": "/home/runner/work/tp-weather-07-blind-test/tp-weather-07-blind-test/ledger_worktree/ledger_chain.jsonl",
     "n_entries": 20,
     "head_sha256": "dba76ef27a8799a1e65a7f09a8321579e96f8da5a8e451dd33f6867deb1393fd",
     "violations": []
