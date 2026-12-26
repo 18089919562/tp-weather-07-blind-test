@@ -1,0 +1,259 @@
+name: Path C-Lite v2 Blind Test (Arrival-Time Cutoff & >=8-Week Winter Ledger)
+
+on:
+  schedule:
+    # --- Pre-cutoff wave-aligned harvesters (outside 90m 12h-paired pre-cutoff exclusion windows; hard-stop 30s before T_cut) ---
+    - cron: '22 22 * * *'   # MOSMIX pre-init harvest (21Z MOSMIX for next 00Z cycle; empirical pub +75..77m, bounded 15m poll)
+    - cron: '22 10 * * *'   # MOSMIX pre-init harvest (09Z MOSMIX for 12Z cycle; empirical pub +75..77m, bounded 15m poll)
+    - cron: '20 3 * * *'    # 00Z Wave 1 harvest (ICON, GFS, AI-GFS, GEFS)
+    - cron: '10 4 * * *'    # 00Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling until 05:44:30Z)
+    - cron: '45 6 * * *'    # 00Z Wave 3a harvest (AIFS-ENS, NAEFS BC)
+    - cron: '40 7 * * *'    # 00Z Wave 3b harvest (IFS 0.25 + early CMA GRAPES ~07:23Z within <=60m)
+    - cron: '25 8 * * *'    # 00Z Wave 4 pre-Full harvest (late CMA GRAPES ~09:27Z + polls IFS 0.1 until 09:59:30Z)
+    - cron: '20 15 * * *'   # 12Z Wave 1 harvest (ICON, GFS, AI-GFS, GEFS)
+    - cron: '10 16 * * *'   # 12Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling until 17:44:30Z)
+    - cron: '45 18 * * *'   # 12Z Wave 3a harvest (AIFS-ENS, NAEFS BC)
+    - cron: '40 19 * * *'   # 12Z Wave 3b harvest (IFS 0.25 + early CMA GRAPES ~19:23Z within <=60m)
+    - cron: '25 20 * * *'   # 12Z Wave 4 pre-Full harvest (late CMA GRAPES ~21:27Z + polls IFS 0.1 until 21:59:30Z)
+
+    # Four daily seals. The CLI waits for the first full second after cutoff.
+    - cron: '45 5,17 * * *'  # 00Z & 12Z Fast Cutoff Seal
+    - cron: '0 10,22 * * *'  # 00Z & 12Z Full Cutoff Seal + Obs + Rolling Verify
+
+    # --- Dedicated Daily Observation & Full Ledger Audit ---
+    - cron: '15 1 * * *'    # Daily Ogimet SYNOP (incl. 333 Tmax/Tmin) + AWC METAR + Rolling Verification
+
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to execute'
+        required: true
+        default: 'verify'
+        type: choice
+        options:
+          - verify
+          - harvest-wave1
+          - harvest-pre-fast
+          - harvest-wave1b
+          - harvest-wave2
+          - harvest-wave3a
+          - harvest-wave3b
+          - harvest-wave4
+          - harvest-mosmix
+          - seal-fast
+          - seal-full
+          - collect-obs
+      cycle_utc:
+        description: 'Target cycle UTC (ISO or auto/next)'
+        required: false
+        default: 'auto'
+        type: string
+      cutoff_mode:
+        description: 'Cutoff mode for sealing'
+        required: false
+        default: 'prospective_strict'
+        type: choice
+        options:
+          - prospective_strict
+          - retroactive_catchup_audit
+      dry_run:
+        description: 'Dry run (skip pushing commits to blind-test-ledger branch)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: path-clite-v2-blind-test
+  cancel-in-progress: false
+
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  OMP_NUM_THREADS: "2"
+  OPENBLAS_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONPATH: "${{ github.workspace }}/src"
+  PATH_CLITE_V2_BUNDLE_DIR: "${{ github.workspace }}/bundle"
+  PATH_CLITE_V2_ARTIFACTS_DIR: "${{ github.workspace }}/ledger_worktree"
+
+jobs:
+  blind-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+
+    steps:
+      - name: Checkout main (code, frozen models & compact seed)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install pure-CPU dependencies & smoke-check eccodes C library
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libeccodes0 libgomp1
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          python -c "import eccodes, lightgbm, omfiles; print('eccodes:', eccodes.codes_get_api_version(), 'lgb:', lightgbm.__version__)"
+
+      - name: Checkout durable blind-test-ledger branch (defeats 7d cache eviction & 60d cron disable)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin blind-test-ledger >/dev/null 2>&1; then
+            git fetch origin blind-test-ledger:refs/remotes/origin/blind-test-ledger
+            git worktree add -B blind-test-ledger "$PATH_CLITE_V2_ARTIFACTS_DIR" origin/blind-test-ledger
+          else
+            git worktree add --orphan -b blind-test-ledger "$PATH_CLITE_V2_ARTIFACTS_DIR"
+          fi
+          mkdir -p "$PATH_CLITE_V2_ARTIFACTS_DIR/snapshots" "$PATH_CLITE_V2_ARTIFACTS_DIR/verification"
+
+      - name: Resolve scheduled or dispatched action
+        id: dispatch
+        env:
+          ACTION: ${{ github.event.inputs.action }}
+          CYCLE: ${{ github.event.inputs.cycle_utc }}
+          MODE: ${{ github.event.inputs.cutoff_mode }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          if [ -z "$ACTION" ]; then
+            MODE="prospective_strict"
+            DRY_RUN="false"
+            case "$CRON" in
+              "22 22 * * *"|"22 10 * * *") ACTION="harvest-mosmix";   CYCLE="next" ;;
+              "20 3 * * *"|"20 15 * * *")  ACTION="harvest-wave1";    CYCLE="auto" ;;
+              "10 4 * * *"|"10 16 * * *")  ACTION="harvest-pre-fast"; CYCLE="auto" ;;
+              "45 5,17 * * *")             ACTION="seal-fast";        CYCLE="auto" ;;
+              "45 6 * * *"|"45 18 * * *")  ACTION="harvest-wave3a";   CYCLE="auto" ;;
+              "40 7 * * *"|"40 19 * * *")  ACTION="harvest-wave3b";   CYCLE="auto" ;;
+              "25 8 * * *"|"25 20 * * *")  ACTION="harvest-wave4";    CYCLE="auto" ;;
+              "0 10,22 * * *")             ACTION="seal-full";        CYCLE="auto" ;;
+              "15 1 * * *")                ACTION="collect-obs";      CYCLE="auto" ;;
+              *)                           ACTION="verify";           CYCLE="auto" ;;
+            esac
+          fi
+          # Keep each dispatch value on a single line of GITHUB_OUTPUT.
+          for value in "$ACTION" "$CYCLE" "$MODE" "$DRY_RUN"; do
+            [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || exit 1
+          done
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
+          echo "cycle=$CYCLE" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "Resolved action=$ACTION cycle=$CYCLE mode=$MODE dry_run=$DRY_RUN cron=$CRON"
+
+      - name: Execute Path C-Lite v2 action
+        env:
+          ACTION: ${{ steps.dispatch.outputs.action }}
+          CYCLE: ${{ steps.dispatch.outputs.cycle }}
+          MODE: ${{ steps.dispatch.outputs.mode }}
+        run: |
+          case "$ACTION" in
+            harvest-mosmix)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models mosmix --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 15 --poll-interval-s 60
+              ;;
+            harvest-wave1)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave1 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
+              ;;
+            harvest-pre-fast)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 95 --poll-interval-s 90
+              ;;
+            harvest-wave1b)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 50 --poll-interval-s 90
+              ;;
+            harvest-wave2)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave2 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
+              ;;
+            harvest-wave3a)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave3a --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 25 --poll-interval-s 90
+              ;;
+            harvest-wave3b)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models ecmwf_ifs_hres,cma_grapes_global --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 20 --poll-interval-s 90
+              ;;
+            harvest-wave4)
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave4 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 95 --poll-interval-s 90
+              ;;
+            seal-fast)
+              python -m path_clite_v2.cli seal-cutoff --cycle-utc "$CYCLE" --cutoff-channel fast --cutoff-mode "$MODE" --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72
+              ;;
+            seal-full)
+              python -m path_clite_v2.cli seal-cutoff --cycle-utc "$CYCLE" --cutoff-channel full --cutoff-mode "$MODE" --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72
+              python -m path_clite_v2.cli collect-obs --ogimet-spacing-sec 4.6
+              python -m path_clite_v2.cli verify-live
+              ;;
+            collect-obs)
+              python -m path_clite_v2.cli collect-obs --ogimet-spacing-sec 4.6
+              python -m path_clite_v2.cli verify-live
+              ;;
+            verify)
+              python -m path_clite_v2.cli verify-ledger --require-nonempty
+              python -m path_clite_v2.cli verify-live
+              ;;
+            *) echo "Unsupported action" >&2; exit 1 ;;
+          esac
+
+      - name: Hard Gate — Verify Cryptographic Hash-Chain Ledger Before Commit
+        if: always()
+        run: |
+          python -m path_clite_v2.cli verify-ledger --require-nonempty
+
+      - name: Commit & Fast-Forward Push Immutable Ledger to blind-test-ledger (retry x3)
+        if: success() && steps.dispatch.outputs.dry_run == 'false'
+        env:
+          ACTION: ${{ steps.dispatch.outputs.action }}
+        run: |
+          cd "$PATH_CLITE_V2_ARTIFACTS_DIR"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No ledger changes to commit."
+            exit 0
+          fi
+          TS_UTC="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git commit -m "path_clite_v2($ACTION): seal/update ledger at ${TS_UTC}"
+          for attempt in 1 2 3; do
+            if git push origin blind-test-ledger; then
+              echo "Pushed blind-test-ledger cleanly on attempt ${attempt}"
+              exit 0
+            fi
+            echo "Push conflict on attempt ${attempt}; rebasing fast-forward..."
+            git pull --rebase origin blind-test-ledger
+            python -m path_clite_v2.cli verify-ledger --require-nonempty
+          done
+          exit 1
+
+      - name: Upload 90-Day Redundancy Artifacts (> 56-day Winter Window)
+        uses: actions/upload-artifact@v4
+        with:
+          name: path-clite-v2-ledger-${{ github.run_id }}
+          path: |
+            ${{ env.PATH_CLITE_V2_ARTIFACTS_DIR }}/ledger_chain.jsonl
+            ${{ env.PATH_CLITE_V2_ARTIFACTS_DIR }}/snapshots/
+            ${{ env.PATH_CLITE_V2_ARTIFACTS_DIR }}/verification/
+          retention-days: 90
+
+      - name: Optional Zero-Secret-Hardcoded Google Drive Mirror (rclone)
+        if: steps.dispatch.outputs.dry_run != 'true'
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+          GDRIVE_REMOTE: ${{ vars.GDRIVE_PATH_CLITE_V2_REMOTE }}
+        run: |
+          if [ -z "$RCLONE_CONF_B64" ] || [ -z "$GDRIVE_REMOTE" ]; then
+            echo "Optional Google Drive sync not configured; skipping."
+            exit 0
+          fi
+          mkdir -p ~/.config/rclone
+          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          rclone copy "$PATH_CLITE_V2_ARTIFACTS_DIR" "$GDRIVE_REMOTE" --exclude ".git/**"

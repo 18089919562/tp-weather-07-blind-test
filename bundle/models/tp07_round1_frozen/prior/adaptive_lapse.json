@@ -1,0 +1,202 @@
+{
+  "format_version": "tp07_adaptive_lapse_v1",
+  "config": {
+    "gamma_min": 0.0,
+    "gamma_max": 0.008,
+    "gamma_anchor": 0.005,
+    "dz_clip_m": 2000.0,
+    "huber_delta_c": 0.5,
+    "reg_intercept_val": 0.005,
+    "reg_intercept_rdg": 0.005,
+    "reg_season_1": 0.015,
+    "reg_season_2": 0.04,
+    "reg_season_rdg": 0.015,
+    "reg_topo_main": 0.06,
+    "reg_topo_winter": 0.015,
+    "reg_wx_cold": 0.03,
+    "reg_wx_warm": 0.12,
+    "reg_wx_ridge": 0.06,
+    "winter_solstice_doy": 355.0,
+    "winter_focus_power": 1.5,
+    "z_clip": 3.5,
+    "use_weather_aux": true,
+    "train_target_mode": "ifs_gfs_plus_comp",
+    "max_iter": 400,
+    "ftol": 1e-11
+  },
+  "feature_names": [
+    "dz_sign_valley",
+    "sin_doy",
+    "cos_doy",
+    "sin_2doy",
+    "cos_2doy",
+    "station_elev_m",
+    "d6_slope_1km_deg",
+    "d6_relief_5km",
+    "d6_valley_depth_5km_m",
+    "d6_valley_depth_25km_m",
+    "d6_tpi_5km",
+    "d6_tpi_25km",
+    "d6_svf",
+    "d6_horizon_loss_dec_sol_min",
+    "d6_cap_potential_5km",
+    "d6_cap_sink_depth_m",
+    "fc_wind_ms",
+    "fc_cloud_pct",
+    "fc_rh_pct"
+  ],
+  "scale_stats": {
+    "elev_norm": [
+      -0.33466666666666667,
+      0.7255066046171734
+    ],
+    "slope": [
+      1.863576671053099,
+      0.9959661333961288
+    ],
+    "relief": [
+      6.305645803038285,
+      1.2851404275118183
+    ],
+    "vdepth5": [
+      6.163827881680555,
+      1.394056953719845
+    ],
+    "vdepth25": [
+      7.236085942248745,
+      0.976066822281431
+    ],
+    "tpi5": [
+      -0.12579129536946615,
+      0.6685212915263368
+    ],
+    "tpi25": [
+      -0.33931373596191405,
+      0.578113392103542
+    ],
+    "svf_open": [
+      0.8948752156905992,
+      0.5169342588056822
+    ],
+    "hloss_dec": [
+      3.9112264083216766,
+      1.2073442191354244
+    ],
+    "cap5": [
+      0.09031537997112185,
+      1.4061918970387517
+    ],
+    "sink": [
+      0.0,
+      0.16333553651272628
+    ],
+    "wind": [
+      0.9500134269139722,
+      0.42693223332701147
+    ],
+    "cloud": [
+      0.7087778091430663,
+      0.4019152131695579
+    ],
+    "rh": [
+      0.6529118728637695,
+      0.24895464582078963
+    ]
+  },
+  "stage1_basis_names": [
+    "val_intercept",
+    "rdg_intercept",
+    "val_sin1",
+    "val_cos1",
+    "val_sin2",
+    "val_cos2",
+    "rdg_sin1",
+    "rdg_cos1",
+    "val_elev",
+    "val_relief",
+    "val_vd5",
+    "val_vd25",
+    "val_slope_in_deep",
+    "val_tpi5",
+    "val_tpi25",
+    "val_svf",
+    "val_hloss",
+    "val_cap5",
+    "val_sink",
+    "val_wcold_elev",
+    "val_wcold_relief",
+    "val_wcold_vd5",
+    "val_wcold_slope_in_deep",
+    "val_wcold_slope_in_shallow",
+    "val_wcold_shallow_hi_basin",
+    "val_wcold_tpi5",
+    "val_wcold_svf",
+    "val_wcold_hloss",
+    "val_wcold_cap5",
+    "val_wcold_sink"
+  ],
+  "beta_stage1": [
+    -0.2675703288556787,
+    -0.5372426066626644,
+    0.518672307696891,
+    -0.2876531231816751,
+    0.20376676383494785,
+    -0.32732690042499607,
+    0.3171890289326249,
+    -0.14071116912167606,
+    0.13070114334116678,
+    0.27880251607340284,
+    0.22171905797979205,
+    0.016230439730994337,
+    -0.2554861799485015,
+    0.1852999996642626,
+    -0.15500042772257633,
+    -0.16060498276285995,
+    0.14606521061816738,
+    0.07826363935621158,
+    0.16180809021140488,
+    -0.27959644474375367,
+    0.4688301669647688,
+    0.3955340064632512,
+    -0.33392954997835056,
+    0.03384985986295969,
+    -0.05787973269415679,
+    0.016482365988381584,
+    -0.20997731615137186,
+    0.11110366684358834,
+    0.0719615812218058,
+    0.09893030691838076
+  ],
+  "stage2_basis_names": [
+    "val_wcold_wind",
+    "val_wcold_cloud",
+    "val_wcold_rh",
+    "val_warm_wind",
+    "val_warm_cloud",
+    "val_warm_rh",
+    "rdg_wcold_wind",
+    "rdg_wcold_cloud",
+    "rdg_wcold_rh"
+  ],
+  "beta_stage2": [
+    0.16468528733100268,
+    0.3387815220344521,
+    0.6427368064524991,
+    -0.020778073328975046,
+    0.0313026849250666,
+    0.14716795053619428,
+    -0.17225104730472116,
+    0.24083838533043192,
+    0.09461499640168208
+  ],
+  "fit_metadata": {
+    "n_input_rows": 27664,
+    "n_fit_examples": 82992,
+    "n_stations": 127,
+    "resolved_train_mode": "ifs_gfs_plus_comp",
+    "train_valid_min_utc": "2022-01-01 00:00:00+00:00",
+    "train_valid_max_utc": "2024-06-25 00:00:00+00:00",
+    "fit_seconds": 1.0657,
+    "fitted_at_utc": "2026-12-25T15:22:36.096974+00:00"
+  }
+}

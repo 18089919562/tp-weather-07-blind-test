@@ -1,0 +1,1234 @@
+"""Feature F13: Path C-Lite v2 Live Forecast Collectors (Reusing M4 Official PP + Standalone AI-GFS/ICON/CMA + Extrema Sub-Steps).
+
+Directly imports and reuses M4's hardened `tp07_eval.official_pp` collectors:
+- `fetch_dwd_mosmix`, `fetch_naefs_bc`, `fetch_ecmwf_ifs_0p1`, `fetch_ecmwf_aifs_ens`,
+  `fetch_open_meteo_dem_ref`, `fetch_raw_nwp_comparators`, `build_http_session`,
+  `validate_single_grib2_message`, `classify_availability_tier`.
+
+Adds standalone collectors (100% guarded by `validate_single_grib2_message`):
+- `fetch_noaa_aigfs`: NOMADS primary + AWS S3 (`noaa-nws-graphcastgfs-pds`) failover; maps NOMADS
+  future-date `HTTP 403` cleanly to `"http_404_not_published"`.
+- `fetch_dwd_icon_global`: Official DWD OpenData REST v1 (`T_2M/TD_2M/RELHUM_2M/U_10M/V_10M/CLCT/PS`)
+  + Open-Meteo S3 (`dwd_icon_global_native`) `.om` failover.
+- `fetch_cma_grapes_global`: Open-Meteo S3 (`cma_grapes_global`) `.om` reader, emitting
+  `missing_reason="lead_unsupported"` for `lead_h > 120`.
+- Bounded pre-cutoff polling (`poll_until_utc`, hard-stopping `30s` before `T_cut`) for GitHub Actions.
+- Non-fatal `api.open-meteo.com` `HTTP 429` handling + optional read-only M4 cache import for
+  retroactive audit (`2026-12-24..25`).
+- Universal `clamp_wind_non_negative()` with clipping audit metadata.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Final, Sequence
+
+import eccodes
+import numpy as np
+import pandas as pd
+import requests
+from scipy.spatial import cKDTree
+
+from tp07_eval.official_pp.collectors import (
+    fetch_dwd_mosmix,
+    fetch_ecmwf_aifs_ens,
+    fetch_ecmwf_ifs_0p1,
+    fetch_naefs_bc,
+    fetch_open_meteo_dem_ref,
+    fetch_raw_nwp_comparators,
+    parse_noaa_idx_ranges,
+)
+from tp07_eval.official_pp.http_utils import (
+    MAX_HTTP_THREADS,
+    build_http_session,
+    decode_regular_ll_grib2_message,
+    normalize_cloud_pct,
+    parse_http_last_modified,
+    request_with_retry,
+    split_grib2_messages,
+    utc_now,
+    validate_single_grib2_message,
+)
+
+from path_clite_v2.cutoff import pair_mosmix_cycle_for_init
+from path_clite_v2.extrema import (
+    clamp_wind_non_negative,
+    fetch_gfs_extrema_blocks,
+    fetch_ifs_extrema_steps,
+    required_extrema_substeps_for_model,
+)
+from path_clite_v2.schemas import (
+    DEFAULT_EXTREMA_LEADS_V2,
+    DEFAULT_LEADS_V2,
+    LIVE_FORECASTS_V2_PK,
+    LIVE_FORECASTS_V2_SCHEMA,
+    MOSMIX_24_EXACT_WMO_IDS,
+    PathConfig,
+    empty_df_for_schema,
+    format_utc_iso,
+    load_v2_stations,
+    normalize_live_forecasts_v2_df,
+    resolve_paths,
+    to_utc_ns,
+    upsert_live_forecasts_v2,
+)
+
+NOAA_AIGFS_MIRRORS: Final[tuple[tuple[str, str], ...]] = (
+    ("NOAA_AIGFS_NOMADS", "https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod"),
+    ("NOAA_AIGFS_AWS_S3", "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com"),
+)
+DWD_V1_BASE: Final[str] = "https://opendata.dwd.de/weather/nwp/v1/m"
+OPEN_METEO_S3_HTTP_BASE: Final[str] = "https://openmeteo.s3.amazonaws.com"
+
+WAVE_MODEL_GROUPS: Final[dict[str, tuple[str, ...]]] = {
+    "mosmix": ("dwd_mosmix_l",),
+    "wave1": ("dwd_icon_global", "noaa_gfs", "noaa_aigfs", "noaa_gefs_avg"),
+    "wave1b": ("noaa_gfs", "noaa_gefs_avg", "noaa_aigfs"),
+    "wave2": ("ecmwf_aifs_single",),
+    "wave3": ("ecmwf_aifs_ens", "naefs_bc", "ecmwf_ifs_hres", "cma_grapes_global"),
+    "wave3a": ("ecmwf_aifs_ens", "naefs_bc"),
+    "wave3b": ("ecmwf_ifs_hres", "cma_grapes_global"),
+    "wave4": ("cma_grapes_global", "ecmwf_ifs_0p1"),
+    "all": (
+        "dwd_mosmix_l",
+        "dwd_icon_global",
+        "noaa_gfs",
+        "noaa_aigfs",
+        "noaa_gefs_avg",
+        "ecmwf_aifs_single",
+        "ecmwf_aifs_ens",
+        "naefs_bc",
+        "ecmwf_ifs_hres",
+        "cma_grapes_global",
+        "ecmwf_ifs_0p1",
+    ),
+}
+
+# Module-level cache for DWD ICON unstructured grid nearest indices
+_ICON_V1_GRID_CACHE: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+_ICON_OM_GRID_CACHE: dict[str, np.ndarray] = {}
+
+
+def _station_coords_sha256(slats: np.ndarray, slons: np.ndarray) -> str:
+    """Key the nearest-grid lookup by exact station coordinates in request order."""
+    digest = hashlib.sha256()
+    for coords in (slats, slons):
+        values = np.asarray(coords, dtype="<f8")
+        digest.update(values.size.to_bytes(8, "little"))
+        digest.update(values.tobytes())
+    return digest.hexdigest()
+
+
+def _nearest_unstructured_indices(
+    grid_lats: np.ndarray,
+    grid_lons: np.ndarray,
+    slats: np.ndarray,
+    slons: np.ndarray,
+) -> np.ndarray:
+    """Fast 3D unit-sphere cKDTree nearest-neighbor lookup for unstructured icosahedral grids (DWD ICON)."""
+    glat_r = np.deg2rad(np.asarray(grid_lats, dtype=np.float64))
+    glon_r = np.deg2rad(np.asarray(grid_lons, dtype=np.float64))
+    gx = np.cos(glat_r) * np.cos(glon_r)
+    gy = np.cos(glat_r) * np.sin(glon_r)
+    gz = np.sin(glat_r)
+    tree = cKDTree(np.column_stack([gx, gy, gz]))
+
+    slat_r = np.deg2rad(np.asarray(slats, dtype=np.float64))
+    slon_r = np.deg2rad(np.asarray(slons, dtype=np.float64))
+    sx = np.cos(slat_r) * np.cos(slon_r)
+    sy = np.cos(slat_r) * np.sin(slon_r)
+    sz = np.sin(slat_r)
+    _, idx = tree.query(np.column_stack([sx, sy, sz]), k=1)
+    return np.asarray(idx, dtype=np.int64)
+
+
+def _decode_unstructured_grib2_safe(frame: bytes) -> tuple[np.ndarray, dict[str, Any]]:
+    """Decode unstructured GRIB2 message strictly after `validate_single_grib2_message`."""
+    clean = validate_single_grib2_message(frame)
+    gid = eccodes.codes_new_from_message(clean)
+    try:
+        vals = np.asarray(eccodes.codes_get_values(gid), dtype=np.float64)
+        meta: dict[str, Any] = {}
+        for k in ("shortName", "units"):
+            try:
+                meta[k] = str(eccodes.codes_get(gid, k))
+            except Exception:
+                pass
+        return vals, meta
+    finally:
+        eccodes.codes_release(gid)
+
+
+def _build_rows_for_lead(
+    *,
+    stations_df: pd.DataFrame,
+    model_name: str,
+    model_short: str,
+    provenance_class: str,
+    init_ts: pd.Timestamp,
+    lead_h: int,
+    upstream_lm: Any,
+    first_seen: pd.Timestamp,
+    fetch_done: pd.Timestamp,
+    missing_reason: str,
+    source: str,
+    source_url: str,
+    t2m_c: np.ndarray | None = None,
+    dpt_c: np.ndarray | None = None,
+    rh_pct: np.ndarray | None = None,
+    cloud_pct: np.ndarray | None = None,
+    u10_ms: np.ndarray | None = None,
+    v10_ms: np.ndarray | None = None,
+    wind_ms: np.ndarray | None = None,
+    sp_hpa: np.ndarray | None = None,
+    grid_elev: np.ndarray | None = None,
+) -> pd.DataFrame:
+    vts = pd.Timestamp(init_ts + pd.Timedelta(hours=int(lead_h))).as_unit("ns")
+    rows: list[dict[str, Any]] = []
+    for i, (_, srow) in enumerate(stations_df.iterrows()):
+        u = float(u10_ms[i]) if (u10_ms is not None and np.isfinite(u10_ms[i])) else np.nan
+        v = float(v10_ms[i]) if (v10_ms is not None and np.isfinite(v10_ms[i])) else np.nan
+        if wind_ms is not None and np.isfinite(wind_ms[i]):
+            w_raw = float(wind_ms[i])
+        elif np.isfinite(u) and np.isfinite(v):
+            w_raw = float(math.hypot(u, v))
+        else:
+            w_raw = np.nan
+        w_clamped = float(max(0.0, w_raw)) if np.isfinite(w_raw) else np.nan
+        rows.append(
+            {
+                "station_id": str(srow["station_id"]),
+                "model_name": model_name,
+                "model_short": model_short,
+                "provenance_class": provenance_class,
+                "provenance_class_code": 1,
+                "is_official_agency": True,
+                "elevation_adjusted": False,
+                "is_spread": False,
+                "forecast_init_time_utc": init_ts,
+                "forecast_lead_hours": int(lead_h),
+                "forecast_valid_time_utc": vts,
+                "upstream_last_modified_utc": upstream_lm,
+                "wall_clock_first_seen_utc": first_seen,
+                "collector_fetch_done_utc": fetch_done,
+                "missing_reason": missing_reason,
+                "forecast_t2m_c": float(t2m_c[i]) if (t2m_c is not None and np.isfinite(t2m_c[i])) else np.nan,
+                "fc_wind_ms": w_clamped,
+                "fc_wind_raw_ms": w_raw,
+                "fc_u10_ms": u,
+                "fc_v10_ms": v,
+                "fc_dpt_c": float(dpt_c[i]) if (dpt_c is not None and np.isfinite(dpt_c[i])) else np.nan,
+                "fc_rh_pct": float(rh_pct[i]) if (rh_pct is not None and np.isfinite(rh_pct[i])) else np.nan,
+                "fc_cloud_pct": float(cloud_pct[i]) if (cloud_pct is not None and np.isfinite(cloud_pct[i])) else np.nan,
+                "fc_sp_hpa": float(sp_hpa[i]) if (sp_hpa is not None and np.isfinite(sp_hpa[i])) else np.nan,
+                "model_grid_elevation_m": float(grid_elev[i]) if (grid_elev is not None and np.isfinite(grid_elev[i])) else np.nan,
+                "latitude": float(srow["latitude"]),
+                "longitude": float(srow["longitude"]),
+                "station_elev_m": float(srow["station_elev_m"]),
+                "source": source,
+                "source_url": source_url,
+            }
+        )
+    return normalize_live_forecasts_v2_df(pd.DataFrame(rows))
+
+
+# ---------------------------------------------------------------------------
+# 1. Standalone NOAA AI-GFS Collector (NOMADS Primary + AWS S3 Failover)
+# ---------------------------------------------------------------------------
+
+
+def fetch_noaa_aigfs(
+    stations_df: pd.DataFrame,
+    init_utc: pd.Timestamp | str,
+    leads: Sequence[int],
+    *,
+    max_workers: int = MAX_HTTP_THREADS,
+    session: requests.Session | None = None,
+) -> pd.DataFrame:
+    """Fetch NOAA AI-GFS 0.25° via NOMADS primary + AWS S3 failover (guarded by `validate_single_grib2_message`).
+
+    Maps NOMADS future-date `HTTP 403` cleanly to `missing_reason = "http_404_not_published"`.
+    """
+    init_ts = to_utc_ns(init_utc)
+    ymd = init_ts.strftime("%Y%m%d")
+    cc = init_ts.strftime("%H")
+    slats = stations_df["latitude"].to_numpy(dtype=np.float64)
+    slons = stations_df["longitude"].to_numpy(dtype=np.float64)
+
+    own_sess = session is None
+    workers = max(1, min(int(max_workers), MAX_HTTP_THREADS))
+    sess = session or build_http_session(ipv4_only=False, pool_maxsize=workers)
+
+    def _collect_lead(lh: int) -> pd.DataFrame:
+        hhh = f"{int(lh):03d}"
+        rel_grib = f"aigfs.{ymd}/{cc}/model/atmos/grib2/aigfs.t{cc}z.sfc.f{hhh}.grib2"
+        rel_idx = f"{rel_grib}.idx"
+        if not (0 <= lh <= 384 and lh % 6 == 0):
+            now = utc_now()
+            return _build_rows_for_lead(
+                stations_df=stations_df,
+                model_name="noaa_aigfs",
+                model_short="AI_GFS",
+                provenance_class="official_raw_nwp",
+                init_ts=init_ts,
+                lead_h=lh,
+                upstream_lm=pd.NaT,
+                first_seen=now,
+                fetch_done=now,
+                missing_reason="lead_unsupported",
+                source=NOAA_AIGFS_MIRRORS[0][0],
+                source_url=f"{NOAA_AIGFS_MIRRORS[0][1]}/{rel_grib}",
+            )
+
+        idx_rec = None
+        used_src, used_base = NOAA_AIGFS_MIRRORS[0]
+        last_rec = None
+        for src_tag, base in NOAA_AIGFS_MIRRORS:
+            rec = request_with_retry(sess, "GET", f"{base}/{rel_idx}", timeout=(10.0, 25.0), max_attempts=2)
+            last_rec = rec
+            if rec.error_reason == "ok" and rec.content:
+                idx_rec = rec
+                used_src, used_base = src_tag, base
+                break
+
+        if idx_rec is None:
+            assert last_rec is not None
+            # NOMADS returns HTTP 403 for future/unpublished date directories!
+            reason = last_rec.error_reason
+            if reason == "http_403_forbidden":
+                reason = "http_404_not_published"
+            done = utc_now()
+            return _build_rows_for_lead(
+                stations_df=stations_df,
+                model_name="noaa_aigfs",
+                model_short="AI_GFS",
+                provenance_class="official_raw_nwp",
+                init_ts=init_ts,
+                lead_h=lh,
+                upstream_lm=pd.NaT,
+                first_seen=last_rec.wall_clock_seen_utc,
+                fetch_done=done,
+                missing_reason=reason,
+                source=used_src,
+                source_url=f"{used_base}/{rel_grib}",
+            )
+
+        entries = parse_noaa_idx_ranges(idx_rec.content.decode("utf-8", errors="replace"))
+        grib_url = f"{used_base}/{rel_grib}"
+        lm_ts = parse_http_last_modified(idx_rec.headers.get("Last-Modified"))
+        first_seen = idx_rec.wall_clock_seen_utc
+        var_specs = [
+            ("2t", "TMP", "2 m above ground", True),
+            ("10u", "UGRD", "10 m above ground", False),
+            ("10v", "VGRD", "10 m above ground", False),
+            ("2d", "DPT", "2 m above ground", False),
+            ("sp", "PRES", "surface", False),
+        ]
+        fcst_want = f"{lh} hour fcst"
+        interp: dict[str, np.ndarray] = {}
+        for key, var, lvl, req in var_specs:
+            ent = next((e for e in entries if e["var"] == var and e["level"] == lvl and e["fcst"] == fcst_want), None)
+            if ent is None:
+                ent = next((e for e in entries if e["var"] == var and e["level"] == lvl), None)
+            if ent is None:
+                if req:
+                    break
+                continue
+            rng = f"bytes={ent['start_byte']}-{ent['end_byte']}" if ent["end_byte"] is not None else f"bytes={ent['start_byte']}-"
+            rec = request_with_retry(sess, "GET", grib_url, headers={"Range": rng}, timeout=(10.0, 35.0), max_attempts=2)
+            if rec.error_reason != "ok" or not rec.content:
+                if req:
+                    break
+                continue
+            if key == "2t":
+                lm_g = parse_http_last_modified(rec.headers.get("Last-Modified"))
+                if pd.notna(lm_g):
+                    lm_ts = lm_g
+                if rec.wall_clock_seen_utc < first_seen:
+                    first_seen = rec.wall_clock_seen_utc
+            frames = split_grib2_messages(rec.content)
+            if not frames:
+                if req:
+                    break
+                continue
+            try:
+                clean = validate_single_grib2_message(frames[0])
+                vals_interp, _meta = decode_regular_ll_grib2_message(clean, slats, slons)
+                interp[key] = vals_interp
+            except Exception:
+                if req:
+                    break
+
+        done = utc_now()
+        if "2t" not in interp:
+            return _build_rows_for_lead(
+                stations_df=stations_df,
+                model_name="noaa_aigfs",
+                model_short="AI_GFS",
+                provenance_class="official_raw_nwp",
+                init_ts=init_ts,
+                lead_h=lh,
+                upstream_lm=lm_ts,
+                first_seen=first_seen,
+                fetch_done=done,
+                missing_reason="decode_error",
+                source=used_src,
+                source_url=grib_url,
+            )
+
+        return _build_rows_for_lead(
+            stations_df=stations_df,
+            model_name="noaa_aigfs",
+            model_short="AI_GFS",
+            provenance_class="official_raw_nwp",
+            init_ts=init_ts,
+            lead_h=lh,
+            upstream_lm=lm_ts,
+            first_seen=first_seen,
+            fetch_done=done,
+            missing_reason="ok",
+            source=used_src,
+            source_url=grib_url,
+            t2m_c=interp["2t"] - 273.15,
+            dpt_c=(interp["2d"] - 273.15) if "2d" in interp else None,
+            u10_ms=interp.get("10u"),
+            v10_ms=interp.get("10v"),
+            sp_hpa=(interp["sp"] / 100.0) if "sp" in interp else None,
+        )
+
+    try:
+        clean_leads = sorted({int(x) for x in leads})
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            dfs = list(ex.map(_collect_lead, clean_leads))
+        return pd.concat(dfs, axis=0, ignore_index=True) if dfs else empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
+    finally:
+        if own_sess:
+            sess.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Open-Meteo S3 Anonymous `.om` Sparse Reader (CMA GRAPES + ICON Failover)
+# ---------------------------------------------------------------------------
+
+
+def _parse_om_bbox(crs_wkt: str) -> tuple[float, float, float, float]:
+    m = re.search(r"BBOX\[\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\]", crs_wkt)
+    if not m:
+        return (-90.0, -180.0, 90.0, 180.0)
+    return float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+
+
+def _read_openmeteo_s3_points(
+    s3_key: str,
+    *,
+    iy: np.ndarray | None,
+    ix: np.ndarray | None,
+    icon_idx: np.ndarray | None,
+    max_workers: int = MAX_HTTP_THREADS,
+) -> np.ndarray:
+    import fsspec
+    from omfiles import OmFileReader
+
+    n_pts = len(icon_idx) if icon_idx is not None else len(iy)  # type: ignore[arg-type]
+    workers = max(1, min(int(max_workers), MAX_HTTP_THREADS, max(1, n_pts)))
+    chunks = [list(range(i, n_pts, workers)) for i in range(workers)]
+
+    def _read_chunk(indices: list[int]) -> list[tuple[int, np.ndarray]]:
+        if not indices:
+            return []
+        local_fs = fsspec.filesystem("s3", anon=True)
+        rd = OmFileReader.from_fsspec(local_fs, f"openmeteo/{s3_key.lstrip('/')}")
+        ndim = len(rd.shape)
+        res: list[tuple[int, np.ndarray]] = []
+        for k in indices:
+            if icon_idx is not None:
+                vec = rd[int(icon_idx[k]), :] if ndim == 2 else rd[0, int(icon_idx[k]), :]
+            else:
+                assert iy is not None and ix is not None
+                vec = rd[int(iy[k]), int(ix[k]), :]
+            res.append((k, np.asarray(vec, dtype=np.float64)))
+        return res
+
+    rows: list[np.ndarray | None] = [None] * n_pts
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for part in ex.map(_read_chunk, chunks):
+            for k, vec in part:
+                rows[k] = vec
+    return np.vstack([r for r in rows if r is not None])
+
+
+def _fetch_openmeteo_s3_model(
+    stations_df: pd.DataFrame,
+    init_ts: pd.Timestamp,
+    leads: Sequence[int],
+    *,
+    model_name: str,
+    model_short: str,
+    s3_prefix: str,
+    is_icon_native: bool,
+    max_supported_lead: int,
+    max_workers: int = MAX_HTTP_THREADS,
+    session: requests.Session | None = None,
+) -> pd.DataFrame:
+    own_sess = session is None
+    sess = session or build_http_session(ipv4_only=False, pool_maxsize=max_workers)
+    run_prefix = (
+        f"data_run/{s3_prefix}/{init_ts.year:04d}/{init_ts.month:02d}/"
+        f"{init_ts.day:02d}/{init_ts.hour:02d}00Z"
+    )
+    meta_url = f"{OPEN_METEO_S3_HTTP_BASE}/{run_prefix}/meta.json"
+    t2m_url = f"{OPEN_METEO_S3_HTTP_BASE}/{run_prefix}/temperature_2m.om"
+    clean_leads = sorted({int(x) for x in leads})
+
+    try:
+        rec_meta = request_with_retry(sess, "GET", meta_url, timeout=(12.0, 25.0), max_attempts=2)
+        if rec_meta.error_reason != "ok" or not rec_meta.content:
+            done = utc_now()
+            return pd.concat(
+                [
+                    _build_rows_for_lead(
+                        stations_df=stations_df,
+                        model_name=model_name,
+                        model_short=model_short,
+                        provenance_class="official_raw_nwp",
+                        init_ts=init_ts,
+                        lead_h=lh,
+                        upstream_lm=pd.NaT,
+                        first_seen=rec_meta.wall_clock_seen_utc,
+                        fetch_done=done,
+                        missing_reason="lead_unsupported" if lh > max_supported_lead else rec_meta.error_reason,
+                        source="OPEN_METEO_S3_DATA_RUN",
+                        source_url=t2m_url,
+                    )
+                    for lh in clean_leads
+                ],
+                axis=0,
+                ignore_index=True,
+            )
+
+        rec_head = request_with_retry(sess, "HEAD", t2m_url, timeout=(12.0, 20.0), max_attempts=2)
+        if rec_head.error_reason != "ok":
+            done = utc_now()
+            return pd.concat(
+                [
+                    _build_rows_for_lead(
+                        stations_df=stations_df,
+                        model_name=model_name,
+                        model_short=model_short,
+                        provenance_class="official_raw_nwp",
+                        init_ts=init_ts,
+                        lead_h=lh,
+                        upstream_lm=pd.NaT,
+                        first_seen=rec_head.wall_clock_seen_utc,
+                        fetch_done=done,
+                        missing_reason="lead_unsupported" if lh > max_supported_lead else rec_head.error_reason,
+                        source="OPEN_METEO_S3_DATA_RUN",
+                        source_url=t2m_url,
+                    )
+                    for lh in clean_leads
+                ],
+                axis=0,
+                ignore_index=True,
+            )
+
+        first_seen = min(rec_meta.wall_clock_seen_utc, rec_head.wall_clock_seen_utc)
+        meta = json.loads(rec_meta.content.decode("utf-8"))
+        ref_ts = to_utc_ns(meta["reference_time"])
+        valid_times = pd.to_datetime(meta["valid_times"], utc=True)
+
+        upstream_lm = parse_http_last_modified(rec_head.headers.get("Last-Modified"))
+        if pd.isna(upstream_lm) and meta.get("created_at"):
+            upstream_lm = to_utc_ns(meta["created_at"])
+
+        step_by_lead: dict[int, int] = {}
+        for ti, vt in enumerate(valid_times):
+            lsec = (vt - ref_ts).total_seconds()
+            if lsec >= 0 and lsec % 3600 == 0:
+                step_by_lead[int(round(lsec / 3600.0))] = ti
+
+        slats = stations_df["latitude"].to_numpy(dtype=np.float64)
+        slons = stations_df["longitude"].to_numpy(dtype=np.float64)
+
+        iy: np.ndarray | None = None
+        ix: np.ndarray | None = None
+        icon_idx: np.ndarray | None = None
+
+        if is_icon_native:
+            cache_k = _station_coords_sha256(slats, slons)
+            if cache_k not in _ICON_OM_GRID_CACHE:
+                from omfiles import OmFileReader
+
+                r_coord = request_with_retry(
+                    sess,
+                    "GET",
+                    f"{OPEN_METEO_S3_HTTP_BASE}/data/dwd_icon_global_native/static/coordinates.om",
+                    timeout=(20.0, 90.0),
+                    max_attempts=2,
+                )
+                if r_coord.error_reason != "ok" or not r_coord.content:
+                    raise RuntimeError(f"ICON coordinates.om fetch failed: {r_coord.error_reason}")
+                with tempfile.NamedTemporaryFile(suffix=".om", delete=True) as tf:
+                    tf.write(r_coord.content)
+                    tf.flush()
+                    rc = OmFileReader(tf.name)
+                    lat_c = np.asarray(rc.get_child_by_index(0)[:], dtype=np.float64).ravel()
+                    lon_c = np.asarray(rc.get_child_by_index(1)[:], dtype=np.float64).ravel()
+                _ICON_OM_GRID_CACHE[cache_k] = _nearest_unstructured_indices(lat_c, lon_c, slats, slons)
+            icon_idx = _ICON_OM_GRID_CACHE[cache_k]
+        else:
+            import fsspec
+            from omfiles import OmFileReader
+
+            lat_min, lon_min, lat_max, lon_max = _parse_om_bbox(str(meta.get("crs_wkt", "")))
+            local_fs = fsspec.filesystem("s3", anon=True)
+            rd_probe = OmFileReader.from_fsspec(local_fs, f"openmeteo/{run_prefix}/temperature_2m.om")
+            nlat, nlon = int(rd_probe.shape[0]), int(rd_probe.shape[1])
+            lats_asc = np.linspace(lat_min, lat_max, nlat)
+            lons_asc = np.linspace(lon_min, lon_max, nlon)
+            iy = np.argmin(np.abs(lats_asc[:, None] - slats[None, :]), axis=0)
+            ix = np.argmin(np.abs(lons_asc[:, None] - slons[None, :]), axis=0)
+
+        t2_mat = _read_openmeteo_s3_points(
+            f"{run_prefix}/temperature_2m.om",
+            iy=iy,
+            ix=ix,
+            icon_idx=icon_idx,
+            max_workers=max_workers,
+        )
+        aux_mats: dict[str, np.ndarray] = {}
+        for aux_key, om_file in (
+            ("10u", "wind_u_component_10m.om"),
+            ("10v", "wind_v_component_10m.om"),
+        ):
+            rh_head = request_with_retry(
+                sess, "HEAD", f"{OPEN_METEO_S3_HTTP_BASE}/{run_prefix}/{om_file}", timeout=(10.0, 15.0), max_attempts=1
+            )
+            if rh_head.error_reason != "ok":
+                continue
+            try:
+                aux_mats[aux_key] = _read_openmeteo_s3_points(
+                    f"{run_prefix}/{om_file}",
+                    iy=iy,
+                    ix=ix,
+                    icon_idx=icon_idx,
+                    max_workers=max_workers,
+                )
+            except Exception:
+                continue
+
+        done = utc_now()
+        dfs: list[pd.DataFrame] = []
+        for lh in clean_leads:
+            ti = step_by_lead.get(int(lh))
+            if lh > max_supported_lead or ti is None or ti >= t2_mat.shape[1]:
+                reason = "lead_unsupported" if lh > max_supported_lead else "http_404_not_published"
+                dfs.append(
+                    _build_rows_for_lead(
+                        stations_df=stations_df,
+                        model_name=model_name,
+                        model_short=model_short,
+                        provenance_class="official_raw_nwp",
+                        init_ts=init_ts,
+                        lead_h=lh,
+                        upstream_lm=upstream_lm,
+                        first_seen=first_seen,
+                        fetch_done=done,
+                        missing_reason=reason,
+                        source="OPEN_METEO_S3_DATA_RUN",
+                        source_url=t2m_url,
+                    )
+                )
+                continue
+
+            t2v = t2_mat[:, ti]
+            t2v = np.where((t2v >= -95.0) & (t2v <= 65.0), t2v, np.nan)
+            dfs.append(
+                _build_rows_for_lead(
+                    stations_df=stations_df,
+                    model_name=model_name,
+                    model_short=model_short,
+                    provenance_class="official_raw_nwp",
+                    init_ts=init_ts,
+                    lead_h=lh,
+                    upstream_lm=upstream_lm,
+                    first_seen=first_seen,
+                    fetch_done=done,
+                    missing_reason="ok",
+                    source="OPEN_METEO_S3_DATA_RUN",
+                    source_url=t2m_url,
+                    t2m_c=t2v,
+                    rh_pct=aux_mats["rh"][:, ti] if ("rh" in aux_mats and ti < aux_mats["rh"].shape[1]) else None,
+                    cloud_pct=aux_mats["tcc"][:, ti] if ("tcc" in aux_mats and ti < aux_mats["tcc"].shape[1]) else None,
+                    u10_ms=aux_mats["10u"][:, ti] if ("10u" in aux_mats and ti < aux_mats["10u"].shape[1]) else None,
+                    v10_ms=aux_mats["10v"][:, ti] if ("10v" in aux_mats and ti < aux_mats["10v"].shape[1]) else None,
+                )
+            )
+        return pd.concat(dfs, axis=0, ignore_index=True) if dfs else empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
+    except Exception:
+        done = utc_now()
+        return pd.concat(
+            [
+                _build_rows_for_lead(
+                    stations_df=stations_df,
+                    model_name=model_name,
+                    model_short=model_short,
+                    provenance_class="official_raw_nwp",
+                    init_ts=init_ts,
+                    lead_h=lh,
+                    upstream_lm=pd.NaT,
+                    first_seen=done,
+                    fetch_done=done,
+                    missing_reason="lead_unsupported" if lh > max_supported_lead else "decode_error",
+                    source="OPEN_METEO_S3_DATA_RUN",
+                    source_url=t2m_url,
+                )
+                for lh in clean_leads
+            ],
+            axis=0,
+            ignore_index=True,
+        )
+    finally:
+        if own_sess:
+            sess.close()
+
+
+def fetch_cma_grapes_global(
+    stations_df: pd.DataFrame,
+    init_utc: pd.Timestamp | str,
+    leads: Sequence[int],
+    *,
+    max_workers: int = MAX_HTTP_THREADS,
+    session: requests.Session | None = None,
+) -> pd.DataFrame:
+    """Fetch CMA GRAPES Global via anonymous Open-Meteo S3 `.om` (`lead_h > 120 -> lead_unsupported`)."""
+    return _fetch_openmeteo_s3_model(
+        stations_df,
+        to_utc_ns(init_utc),
+        leads,
+        model_name="cma_grapes_global",
+        model_short="CMA",
+        s3_prefix="cma_grapes_global",
+        is_icon_native=False,
+        max_supported_lead=120,
+        max_workers=max_workers,
+        session=session,
+    )
+
+
+def fetch_dwd_icon_global(
+    stations_df: pd.DataFrame,
+    init_utc: pd.Timestamp | str,
+    leads: Sequence[int],
+    *,
+    max_workers: int = MAX_HTTP_THREADS,
+    session: requests.Session | None = None,
+) -> pd.DataFrame:
+    """Fetch DWD ICON Global via official DWD v1 REST (primary, ~24h retention) + Open-Meteo S3 `.om` failover."""
+    init_ts = to_utc_ns(init_utc)
+    run_iso = f"{init_ts.strftime('%Y-%m-%dT%H')}%3A00"
+    own_sess = session is None
+    sess = session or build_http_session(ipv4_only=False, pool_maxsize=max_workers)
+    clean_leads = sorted({int(x) for x in leads})
+
+    try:
+        # Quick HEAD check on DWD v1 static CLAT to see if cycle is within DWD's ~24h retention window
+        probe_url = f"{DWD_V1_BASE}/icon/p/T_2M/r/{run_iso}/s/PT{clean_leads[0]:03d}H00M.grib2"
+        rec_p = request_with_retry(sess, "HEAD", probe_url, timeout=(10.0, 20.0), max_attempts=1)
+        if rec_p.error_reason != "ok":
+            # Fall back seamlessly to Open-Meteo S3 anonymous native archive (`2026-12-21..25`)
+            return _fetch_openmeteo_s3_model(
+                stations_df,
+                init_ts,
+                clean_leads,
+                model_name="dwd_icon_global",
+                model_short="ICON",
+                s3_prefix="dwd_icon_global_native",
+                is_icon_native=True,
+                max_supported_lead=180,
+                max_workers=max_workers,
+                session=sess,
+            )
+
+        slats = stations_df["latitude"].to_numpy(dtype=np.float64)
+        slons = stations_df["longitude"].to_numpy(dtype=np.float64)
+        cache_key = f"{init_ts.strftime('%Y%m%d%H')}_{_station_coords_sha256(slats, slons)}"
+        if cache_key not in _ICON_V1_GRID_CACHE:
+            def _get_static(param: str) -> np.ndarray:
+                u = f"{DWD_V1_BASE}/icon/p/{param}/r/{run_iso}/s/PT000H00M.grib2"
+                r = request_with_retry(sess, "GET", u, timeout=(12.0, 60.0), max_attempts=2)
+                if r.error_reason != "ok" or not r.content:
+                    raise RuntimeError(f"ICON v1 static {param} failed: {r.error_reason}")
+                arr, _ = _decode_unstructured_grib2_safe(split_grib2_messages(r.content)[0])
+                return arr
+
+            clat = _get_static("CLAT")
+            clon = _get_static("CLON")
+            hsurf = _get_static("HSURF")
+            idx = _nearest_unstructured_indices(clat, clon, slats, slons)
+            _ICON_V1_GRID_CACHE[cache_key] = (idx, hsurf[idx])
+
+        icon_idx, hsurf_stns = _ICON_V1_GRID_CACHE[cache_key]
+        params_map = [("2t", "T_2M", True), ("10u", "U_10M", False), ("10v", "V_10M", False), ("rh", "RELHUM_2M", False)]
+        dfs: list[pd.DataFrame] = []
+        for lh in clean_leads:
+            step_str = f"PT{int(lh):03d}H00M"
+            t2_url = f"{DWD_V1_BASE}/icon/p/T_2M/r/{run_iso}/s/{step_str}.grib2"
+            if not (0 <= lh <= 180 and (lh <= 78 or lh % 3 == 0)):
+                now = utc_now()
+                dfs.append(
+                    _build_rows_for_lead(
+                        stations_df=stations_df,
+                        model_name="dwd_icon_global",
+                        model_short="ICON",
+                        provenance_class="official_raw_nwp",
+                        init_ts=init_ts,
+                        lead_h=lh,
+                        upstream_lm=pd.NaT,
+                        first_seen=now,
+                        fetch_done=now,
+                        missing_reason="lead_unsupported",
+                        source="DWD_OPENDATA_V1",
+                        source_url=t2_url,
+                        grid_elev=hsurf_stns,
+                    )
+                )
+                continue
+
+            vals_d: dict[str, np.ndarray] = {}
+            first_seen = utc_now()
+            lm_ts: Any = pd.NaT
+            fail_reason: str | None = None
+            for k, p_name, req in params_map:
+                u = f"{DWD_V1_BASE}/icon/p/{p_name}/r/{run_iso}/s/{step_str}.grib2"
+                r = request_with_retry(sess, "GET", u, timeout=(12.0, 60.0), max_attempts=2)
+                if r.error_reason != "ok" or not r.content:
+                    if req:
+                        first_seen = r.wall_clock_seen_utc
+                        fail_reason = r.error_reason
+                        break
+                    continue
+                if k == "2t":
+                    first_seen = r.wall_clock_seen_utc
+                    lm_ts = parse_http_last_modified(r.headers.get("Last-Modified"))
+                try:
+                    arr, _meta = _decode_unstructured_grib2_safe(split_grib2_messages(r.content)[0])
+                    vals_d[k] = arr[icon_idx]
+                except Exception:
+                    if req:
+                        fail_reason = "decode_error"
+                        break
+
+            done = utc_now()
+            if fail_reason is not None or "2t" not in vals_d:
+                dfs.append(
+                    _build_rows_for_lead(
+                        stations_df=stations_df,
+                        model_name="dwd_icon_global",
+                        model_short="ICON",
+                        provenance_class="official_raw_nwp",
+                        init_ts=init_ts,
+                        lead_h=lh,
+                        upstream_lm=lm_ts,
+                        first_seen=first_seen,
+                        fetch_done=done,
+                        missing_reason=fail_reason or "decode_error",
+                        source="DWD_OPENDATA_V1",
+                        source_url=t2_url,
+                        grid_elev=hsurf_stns,
+                    )
+                )
+            else:
+                dfs.append(
+                    _build_rows_for_lead(
+                        stations_df=stations_df,
+                        model_name="dwd_icon_global",
+                        model_short="ICON",
+                        provenance_class="official_raw_nwp",
+                        init_ts=init_ts,
+                        lead_h=lh,
+                        upstream_lm=lm_ts,
+                        first_seen=first_seen,
+                        fetch_done=done,
+                        missing_reason="ok",
+                        source="DWD_OPENDATA_V1",
+                        source_url=t2_url,
+                        t2m_c=vals_d["2t"] - 273.15,
+                        rh_pct=np.clip(vals_d["rh"], 0.0, 100.0) if "rh" in vals_d else None,
+                        u10_ms=vals_d.get("10u"),
+                        v10_ms=vals_d.get("10v"),
+                        grid_elev=hsurf_stns,
+                    )
+                )
+        return pd.concat(dfs, axis=0, ignore_index=True) if dfs else empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
+    except Exception:
+        return _fetch_openmeteo_s3_model(
+            stations_df,
+            init_ts,
+            clean_leads,
+            model_name="dwd_icon_global",
+            model_short="ICON",
+            s3_prefix="dwd_icon_global_native",
+            is_icon_native=True,
+            max_supported_lead=180,
+            max_workers=max_workers,
+            session=sess,
+        )
+    finally:
+        if own_sess:
+            sess.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Unified Cycle Harvest Orchestrator (with Extrema Sub-Steps & Bounded Polling)
+# ---------------------------------------------------------------------------
+
+
+def import_m4_cached_forecasts(
+    m4_parquet_path: Path | str,
+    *,
+    cycles_utc: Sequence[pd.Timestamp | str] | None = None,
+    models_filter: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Read-only import of M4 `live_official_pp_forecasts.parquet` (preserving exact original timestamps)."""
+    p = Path(m4_parquet_path)
+    if not p.is_file():
+        return empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
+    df = pd.read_parquet(p)
+    df["forecast_init_time_utc"] = to_utc_ns(df["forecast_init_time_utc"])
+    if cycles_utc is not None:
+        cset = {to_utc_ns(c) for c in cycles_utc}
+        # Also include paired causal MOSMIX cycles (init - 3h)
+        mos_set = {pair_mosmix_cycle_for_init(c) for c in cset if c.hour in (0, 12)}
+        df = df.loc[df["forecast_init_time_utc"].isin(cset | mos_set)].copy()
+    if models_filter is not None:
+        df = df.loc[df["model_name"].astype(str).isin(set(models_filter))].copy()
+    return normalize_live_forecasts_v2_df(df)
+
+
+def collect_cycle_forecasts_v2(
+    init_utc: pd.Timestamp | str,
+    *,
+    paths: PathConfig | None = None,
+    stations_df: pd.DataFrame | None = None,
+    leads: Sequence[int] = DEFAULT_LEADS_V2,
+    extrema_leads: Sequence[int] = DEFAULT_EXTREMA_LEADS_V2,
+    models: Sequence[str] | str = "all",
+    include_open_meteo_class4: bool = False,
+    import_m4_cache_if_available: bool = False,
+    include_ifs_0p1_ens: bool = False,
+    poll_until_utc: pd.Timestamp | str | None = None,
+    poll_interval_s: float = 90.0,
+    max_poll_s: float | None = None,
+    max_workers: int = MAX_HTTP_THREADS,
+    resume: bool = True,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Harvest forecasts for one `00Z`/`12Z` cycle across official PP + raw NWP + 24h extrema sub-steps.
+
+    Supports bounded pre-cutoff polling (`poll_until_utc`, hard-stopping `30s` before `T_cut`) and
+    hardened `upsert_live_forecasts_v2()` (never overwriting `"ok"` rows, preserving earliest
+    `wall_clock_first_seen_utc`, always recomputing `effective_avail_utc` & `availability_tier`).
+    """
+    cfg = paths or resolve_paths()
+    stns = stations_df if stations_df is not None else load_v2_stations(cfg)
+    init_ts = to_utc_ns(init_utc)
+    lead_list = sorted({int(x) for x in leads})
+    ext_lead_list = sorted({int(x) for x in extrema_leads if int(x) >= 24})
+
+    if isinstance(models, str):
+        model_group = list(WAVE_MODEL_GROUPS.get(models.lower(), (models,)))
+    else:
+        model_group = list(models)
+
+    # Optionally import read-only M4 cache first (useful for retroactive 2026-12-24..25 Open-Meteo 429 avoidance)
+    cached_imported_rows = 0
+    if import_m4_cache_if_available and cfg.m4_live_forecasts_parquet is not None and cfg.m4_live_forecasts_parquet.is_file():
+        m4_df = import_m4_cached_forecasts(cfg.m4_live_forecasts_parquet, cycles_utc=[init_ts])
+        if len(m4_df) > 0:
+            _, _ = upsert_live_forecasts_v2(m4_df, cfg.live_forecasts_path)
+            cached_imported_rows = int(len(m4_df))
+
+    poll_deadline = to_utc_ns(poll_until_utc) if poll_until_utc is not None else None
+    if max_poll_s is not None and float(max_poll_s) > 0:
+        cap_dl = pd.Timestamp(utc_now() + pd.Timedelta(seconds=float(max_poll_s))).as_unit("ns")
+        poll_deadline = cap_dl if poll_deadline is None else min(poll_deadline, cap_dl)
+    workers = max(1, min(int(max_workers), MAX_HTTP_THREADS))
+    sess = build_http_session(ipv4_only=False, pool_maxsize=workers)
+    ipv4_sess = build_http_session(ipv4_only=True, pool_maxsize=2)
+
+    attempt_num = 0
+    all_wind_audits: list[dict[str, Any]] = []
+    collected_parts: list[pd.DataFrame] = []
+    model_logs: dict[str, Any] = {}
+
+    def _existing_ok_leads(model_name: str, check_init: pd.Timestamp, *, require_extrema: bool = False) -> set[int]:
+        if not resume or not cfg.live_forecasts_path.is_file():
+            return set()
+        try:
+            cols = ["model_name", "forecast_init_time_utc", "forecast_lead_hours", "missing_reason"]
+            if require_extrema:
+                cols.append("fc_tmax_c")
+            cur = pd.read_parquet(cfg.live_forecasts_path, columns=cols)
+            cur["forecast_init_time_utc"] = to_utc_ns(cur["forecast_init_time_utc"])
+            m = (
+                (cur["model_name"].astype(str) == model_name)
+                & (cur["forecast_init_time_utc"] == check_init)
+                & (cur["missing_reason"].astype(str) == "ok")
+            )
+            if require_extrema:
+                m = m & cur["fc_tmax_c"].notna()
+            return set(int(x) for x in cur.loc[m, "forecast_lead_hours"].unique())
+        except Exception:
+            return set()
+
+    try:
+        while True:
+            attempt_num += 1
+            batch_parts: list[pd.DataFrame] = []
+            still_missing_404 = False
+
+            # 1. DWD MOSMIX_L (causal cycle init - 3h; single <10KB KMZ per station covers all 247h incl. 12h TX/TN!)
+            if "dwd_mosmix_l" in model_group and init_ts.hour in (0, 12):
+                mos_cycle = pair_mosmix_cycle_for_init(init_ts)
+                # Build required valid_times: main leads + 12h extrema anchor leads (L-12, L)
+                mos_leads_needed = sorted(
+                    set(lead_list) | {L - 12 for L in ext_lead_list if L - 12 >= 6} | set(ext_lead_list)
+                )
+                done_mos = _existing_ok_leads("dwd_mosmix_l", mos_cycle)
+                mos_valid_times = [
+                    pd.Timestamp(init_ts + pd.Timedelta(hours=lh)).as_unit("ns")
+                    for lh in mos_leads_needed
+                    if (lh + 3) not in done_mos
+                ]
+                if mos_valid_times:
+                    try:
+                        df_mos = fetch_dwd_mosmix(
+                            stns,
+                            cycle_utc=mos_cycle,
+                            valid_times_utc=mos_valid_times,
+                            include_prefix_matches=False,
+                            available_wmos=MOSMIX_24_EXACT_WMO_IDS,
+                            max_workers=workers,
+                            session=sess,
+                        )
+                        if len(df_mos) > 0:
+                            batch_parts.append(normalize_live_forecasts_v2_df(df_mos))
+                            if (df_mos["missing_reason"] == "http_404_not_published").all():
+                                still_missing_404 = True
+                        model_logs["dwd_mosmix_l"] = {"rows": int(len(df_mos)), "mos_cycle": format_utc_iso(mos_cycle)}
+                    except Exception as exc:
+                        model_logs["dwd_mosmix_l"] = {"error": str(exc)}
+
+            # 2. Raw NWP comparators via M4 (ecmwf_aifs_single, ecmwf_ifs_hres, noaa_gfs, noaa_gefs_avg)
+            raw_m4_models = [
+                m for m in ("ecmwf_aifs_single", "ecmwf_ifs_hres", "noaa_gfs", "noaa_gefs_avg") if m in model_group
+            ]
+            for rm in raw_m4_models:
+                sub_steps = required_extrema_substeps_for_model(rm, ext_lead_list) if ext_lead_list else []
+                # For IFS, fetch main leads via M4 and intermediate 3h/6h extrema steps via fetch_ifs_extrema_steps
+                if rm == "ecmwf_ifs_hres":
+                    want_main = [lh for lh in lead_list if lh not in _existing_ok_leads(rm, init_ts)]
+                    if want_main:
+                        df_r = fetch_raw_nwp_comparators(
+                            stns, init_ts, want_main, models=(rm,), max_workers=workers, session=sess
+                        )
+                        if len(df_r) > 0:
+                            batch_parts.append(normalize_live_forecasts_v2_df(df_r))
+                            if (df_r["missing_reason"] == "http_404_not_published").any():
+                                still_missing_404 = True
+                    want_ext = [s for s in sub_steps if s not in _existing_ok_leads(rm, init_ts, require_extrema=True)]
+                    if want_ext:
+                        df_ix = fetch_ifs_extrema_steps(
+                            stns, init_ts, want_ext, resolution="0p25", max_workers=workers, session=sess
+                        )
+                        if len(df_ix) > 0:
+                            batch_parts.append(normalize_live_forecasts_v2_df(df_ix))
+                    model_logs[rm] = {"main_queried": want_main, "extrema_steps_queried": want_ext}
+                elif rm == "noaa_gfs":
+                    want_main = [lh for lh in lead_list if lh not in _existing_ok_leads(rm, init_ts)]
+                    if want_main:
+                        df_r = fetch_raw_nwp_comparators(
+                            stns, init_ts, want_main, models=(rm,), max_workers=workers, session=sess
+                        )
+                        if len(df_r) > 0:
+                            batch_parts.append(normalize_live_forecasts_v2_df(df_r))
+                            if (df_r["missing_reason"] == "http_404_not_published").any():
+                                still_missing_404 = True
+                    want_ext = [s for s in sub_steps if s not in _existing_ok_leads(rm, init_ts, require_extrema=True)]
+                    if want_ext:
+                        df_gx = fetch_gfs_extrema_blocks(stns, init_ts, want_ext, max_workers=workers, session=sess)
+                        if len(df_gx) > 0:
+                            batch_parts.append(normalize_live_forecasts_v2_df(df_gx))
+                    model_logs[rm] = {"main_queried": want_main, "extrema_blocks_queried": want_ext}
+                else:
+                    # ecmwf_aifs_single, noaa_gefs_avg: include 6h intermediate leads for discrete_6h_t2m_maxmin
+                    all_l = sorted(set(lead_list) | set(sub_steps))
+                    want_l = [lh for lh in all_l if lh not in _existing_ok_leads(rm, init_ts)]
+                    if want_l:
+                        df_r = fetch_raw_nwp_comparators(
+                            stns, init_ts, want_l, models=(rm,), max_workers=workers, session=sess
+                        )
+                        if len(df_r) > 0:
+                            batch_parts.append(normalize_live_forecasts_v2_df(df_r))
+                            if (df_r["missing_reason"] == "http_404_not_published").any():
+                                still_missing_404 = True
+                    model_logs[rm] = {"leads_queried": want_l}
+
+            # 3. Standalone NOAA AI-GFS
+            if "noaa_aigfs" in model_group:
+                sub_s = required_extrema_substeps_for_model("noaa_aigfs", ext_lead_list) if ext_lead_list else []
+                all_l = sorted(set(lead_list) | set(sub_s))
+                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("noaa_aigfs", init_ts)]
+                if want_l:
+                    df_ag = fetch_noaa_aigfs(stns, init_ts, want_l, max_workers=workers, session=sess)
+                    if len(df_ag) > 0:
+                        batch_parts.append(df_ag)
+                        if (df_ag["missing_reason"] == "http_404_not_published").any():
+                            still_missing_404 = True
+                model_logs["noaa_aigfs"] = {"leads_queried": want_l}
+
+            # 4. Standalone DWD ICON Global (DWD v1 + OM S3 failover)
+            if "dwd_icon_global" in model_group:
+                sub_s = required_extrema_substeps_for_model("dwd_icon_global", ext_lead_list) if ext_lead_list else []
+                all_l = sorted(set(lead_list) | set(sub_s))
+                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("dwd_icon_global", init_ts)]
+                if want_l:
+                    df_ic = fetch_dwd_icon_global(stns, init_ts, want_l, max_workers=workers, session=sess)
+                    if len(df_ic) > 0:
+                        batch_parts.append(df_ic)
+                        if (df_ic["missing_reason"] == "http_404_not_published").any():
+                            still_missing_404 = True
+                model_logs["dwd_icon_global"] = {"leads_queried": want_l}
+
+            # 5. Standalone CMA GRAPES Global (OM S3; >120h -> lead_unsupported)
+            if "cma_grapes_global" in model_group:
+                sub_s = required_extrema_substeps_for_model("cma_grapes_global", ext_lead_list) if ext_lead_list else []
+                all_l = sorted(set(lead_list) | set(sub_s))
+                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("cma_grapes_global", init_ts)]
+                if want_l:
+                    df_cm = fetch_cma_grapes_global(stns, init_ts, want_l, max_workers=workers, session=sess)
+                    if len(df_cm) > 0:
+                        batch_parts.append(df_cm)
+                        if (df_cm["missing_reason"] == "http_404_not_published").any():
+                            still_missing_404 = True
+                model_logs["cma_grapes_global"] = {"leads_queried": want_l}
+
+            # 6. Official PP: NAEFS BC (`geavg`, `ge50pt`, `gespr`)
+            if "naefs_bc" in model_group:
+                sub_s = required_extrema_substeps_for_model("naefs_bc_geavg", ext_lead_list) if ext_lead_list else []
+                all_l = sorted(set(lead_list) | set(sub_s))
+                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("naefs_bc_geavg", init_ts)]
+                if want_l:
+                    df_nf = fetch_naefs_bc(
+                        stns, init_ts, want_l, stats=("geavg", "ge50pt", "gespr"), max_workers=workers, session=sess
+                    )
+                    if len(df_nf) > 0:
+                        batch_parts.append(normalize_live_forecasts_v2_df(df_nf))
+                        if (df_nf["missing_reason"] == "http_404_not_published").any():
+                            still_missing_404 = True
+                model_logs["naefs_bc"] = {"leads_queried": want_l}
+
+            # 7. Official High-Res: ECMWF IFS 0.1° HRES (+ optional 3h/6h extrema steps)
+            if "ecmwf_ifs_0p1" in model_group:
+                want_main = [lh for lh in lead_list if lh not in _existing_ok_leads("ecmwf_ifs_0p1_hres", init_ts)]
+                if want_main:
+                    df_i01 = fetch_ecmwf_ifs_0p1(
+                        stns,
+                        init_ts,
+                        want_main,
+                        include_ens=include_ifs_0p1_ens,
+                        fetch_orography=False,
+                        max_workers=workers,
+                        session=sess,
+                    )
+                    if len(df_i01) > 0:
+                        batch_parts.append(normalize_live_forecasts_v2_df(df_i01))
+                        if (df_i01["missing_reason"] == "http_404_not_published").any():
+                            still_missing_404 = True
+                # IFS 0p1 publishes ~+9.6h (full channel only, where valid <= init+10h excludes 3/6/9h sub-steps),
+                # so Day-1 (L=24h) cannot pass the full-channel post-valid guard; fetch usable L >= 48h (48, 72h)
+                # native 3h/6h mx2t3/mn2t3 sub-steps instead (0 wasted Range-GETs on unusable 3..9h steps)!
+                i01_ext = [L for L in ext_lead_list if L >= 48]
+                sub_s = required_extrema_substeps_for_model("ecmwf_ifs_0p1_hres", i01_ext) if i01_ext else []
+                want_ext = [s for s in sub_s if s not in _existing_ok_leads("ecmwf_ifs_0p1_hres", init_ts, require_extrema=True)]
+                if want_ext:
+                    df_i01x = fetch_ifs_extrema_steps(
+                        stns, init_ts, want_ext, resolution="0p1", max_workers=workers, session=sess
+                    )
+                    if len(df_i01x) > 0:
+                        batch_parts.append(normalize_live_forecasts_v2_df(df_i01x))
+                model_logs["ecmwf_ifs_0p1"] = {"main_queried": want_main, "extrema_steps_queried": want_ext}
+
+            # 8. Official AI Ensemble: ECMWF AIFS-ENS (51 members x 3 fields -> query canonical leads for fast CI budget)
+            if "ecmwf_aifs_ens" in model_group:
+                want_l = [lh for lh in lead_list if lh not in _existing_ok_leads("ecmwf_aifs_ens_mean", init_ts)]
+                if want_l:
+                    df_ae = fetch_ecmwf_aifs_ens(
+                        stns, init_ts, want_l, fetch_orography=False, max_workers=workers, session=sess
+                    )
+                    if len(df_ae) > 0:
+                        batch_parts.append(normalize_live_forecasts_v2_df(df_ae))
+                        if (df_ae["missing_reason"] == "http_404_not_published").any():
+                            still_missing_404 = True
+                model_logs["ecmwf_aifs_ens"] = {"leads_queried": want_l}
+
+            # 9. Strictly Segregated Class-4 Open-Meteo DEM Ref (non-fatal on HTTP 429!)
+            if include_open_meteo_class4:
+                want_om = [lh for lh in lead_list if lh not in _existing_ok_leads("open_meteo_dem_ecmwf_ifs025", init_ts)]
+                if want_om:
+                    try:
+                        df_om = fetch_open_meteo_dem_ref(stns, init_ts, want_om, session=ipv4_sess)
+                        if len(df_om) > 0:
+                            batch_parts.append(normalize_live_forecasts_v2_df(df_om))
+                        model_logs["open_meteo_dem_ref"] = {
+                            "rows": int(len(df_om)),
+                            "reasons": sorted(set(df_om["missing_reason"].astype(str))) if len(df_om) else [],
+                        }
+                    except Exception as exc:
+                        model_logs["open_meteo_dem_ref"] = {"non_fatal_error": str(exc)}
+
+            if batch_parts:
+                batch_df = pd.concat(batch_parts, axis=0, ignore_index=True)
+                batch_df, w_audit = clamp_wind_non_negative(batch_df)
+                all_wind_audits.append(w_audit)
+                collected_parts.append(batch_df)
+                _, _ = upsert_live_forecasts_v2(batch_df, cfg.live_forecasts_path)
+
+            # Bounded pre-cutoff polling loop (hard-stops >= 30s before T_cut)
+            if poll_deadline is None or not still_missing_404:
+                break
+            now_ts = utc_now()
+            rem_s = (poll_deadline - now_ts).total_seconds()
+            if rem_s <= 30.0:
+                break
+            sleep_s = min(float(poll_interval_s), max(5.0, rem_s - 30.0))
+            time.sleep(sleep_s)
+    finally:
+        sess.close()
+        ipv4_sess.close()
+
+    merged_all = (
+        pd.read_parquet(cfg.live_forecasts_path)
+        if cfg.live_forecasts_path.is_file()
+        else empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
+    )
+    total_clipped = sum(int(a.get("wind_clipped_count", 0)) for a in all_wind_audits)
+    report = {
+        "cycle_utc": format_utc_iso(init_ts),
+        "models_requested": model_group,
+        "leads_requested": lead_list,
+        "extrema_leads_requested": ext_lead_list,
+        "poll_attempts": attempt_num,
+        "m4_cached_imported_rows": cached_imported_rows,
+        "wind_clipped_count": total_clipped,
+        "wind_audits": all_wind_audits,
+        "model_logs": model_logs,
+        "live_forecasts_total_rows": int(len(merged_all)),
+    }
+    return merged_all, report
