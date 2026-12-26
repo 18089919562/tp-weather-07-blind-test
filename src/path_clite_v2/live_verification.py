@@ -108,7 +108,20 @@ def _validate_and_filter_obs(
         seen = to_utc_ns(out["obs_first_seen_utc"])
         out["obs_first_seen_utc"] = seen
         eligible &= seen.notna() & (seen <= cutoff)
-    return out.loc[eligible].copy().reset_index(drop=True)
+    out = out.loc[eligible].copy().reset_index(drop=True)
+    if any(col.startswith("obs_reconciled_") for col in out.columns):
+        # A later archive match has its own arrival time, independent of the
+        # original observation. An undated match cannot be used as of cutoff.
+        rec_ts = to_utc_ns(out["obs_reconciled_utc"]) if "obs_reconciled_utc" in out else pd.Series(
+            pd.NaT, index=out.index, dtype="datetime64[ns, UTC]",
+        )
+        hidden = rec_ts.isna() | (rec_ts > cutoff)
+        out["obs_reconciled_utc"] = rec_ts.mask(hidden)
+        values = out.get("obs_reconciled_ghcnh_c", pd.Series(np.nan, index=out.index))
+        out["obs_reconciled_ghcnh_c"] = values.mask(hidden, np.nan)
+        source = out.get("obs_reconciled_source", pd.Series(index=out.index, dtype=object))
+        out["obs_reconciled_source"] = source.astype(object).mask(hidden, None)
+    return out
 
 
 def _select_baseline_tag(available_tags: Sequence[str], target_var: str) -> str:
@@ -299,6 +312,7 @@ def _score_stratum_arrays(
     baseline_tag: str,
     draws: int = BOOTSTRAP_DRAWS,
     seed: int = BOOTSTRAP_SEED,
+    scored_slot_init_ns_out: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Pure-NumPy vectorized stratum scorer (0 DataFrame copies, cached slot SHA-256, batched bootstrap)."""
     if row_idx.size == 0:
@@ -364,7 +378,10 @@ def _score_stratum_arrays(
         uniq_c, cell_code = np.unique(pack.slot_cell_rank[m_slots], return_inverse=True)
         n_cells = int(uniq_c.size)
         cell_n_f = np.bincount(cell_code, minlength=n_cells).astype(np.float64)
-        n_cycles = int(np.unique(pack.slot_init_ns[m_slots]).size)
+        cycles = np.unique(pack.slot_init_ns[m_slots])
+        n_cycles = int(cycles.size)
+        if scored_slot_init_ns_out is not None and cutoff_mode == "prospective_strict":
+            scored_slot_init_ns_out.update(cycles.tolist())
         n_weeks = int(np.unique(pack.slot_week_id[m_slots]).size)
         payload = "\n".join(pack.slot_key_lines[i] for i in m_slots.tolist()).encode("utf-8")
         slot_sha = hashlib.sha256(payload).hexdigest()
@@ -379,6 +396,10 @@ def _score_stratum_arrays(
     all_bpos = np.arange(n_base, dtype=np.int32)
 
     for tag, t_rows in tag_slices.items():
+        # The official baseline supplies the intersection for Class-4 but
+        # must not emit a second score or contribute its unmatched cycles.
+        if benchmark_section == BENCHMARK_SECTION_CLASS4 and not tag.startswith("ref_class4_"):
+            continue
         if tag == baseline_tag:
             m_slots = b_slots
             b_pos = all_bpos
@@ -634,7 +655,7 @@ def verify_live_blind_test(
     unverified_future_rows = 0
     post_valid_excluded_rows = 0
     all_rows_scored: list[dict[str, Any]] = []
-    prospective_verified_days: set[str] = set()
+    scored_prosp_init_ns: set[int] = set()
 
     if snap_frames and len(obs_df) > 0:
         snaps = pd.concat(snap_frames, axis=0, ignore_index=True)
@@ -698,13 +719,6 @@ def verify_live_blind_test(
             if pack.n_rows == 0:
                 continue
 
-            if cmode == "prospective_strict":
-                # Slot construction already excludes nonfinite predictions and
-                # observations for this specific target. Count UTC cycle days.
-                verified = pd.to_datetime(np.unique(pack.slot_init_ns), unit="ns", utc=True)
-                in_window = verified[(win_start_ts <= verified) & (verified <= obs_cut_ts)]
-                prospective_verified_days.update(in_window.strftime("%Y-%m-%d"))
-
             init_masks: list[tuple[str, np.ndarray]] = [
                 ("all_00z_12z", np.ones(pack.n_rows, dtype=bool)),
                 ("00Z", pack.init_hr == 0),
@@ -748,6 +762,7 @@ def verify_live_blind_test(
                                     lead_bucket=lb_name,
                                     benchmark_section=BENCHMARK_SECTION_OFFICIAL,
                                     baseline_tag=b_tag_off,
+                                    scored_slot_init_ns_out=scored_prosp_init_ns,
                                     draws=bootstrap_draws,
                                     seed=bootstrap_seed,
                                 )
@@ -777,11 +792,11 @@ def verify_live_blind_test(
                                 lead_bucket=lb_name,
                                 benchmark_section=BENCHMARK_SECTION_CLASS4,
                                 baseline_tag=b_tag_c4,
+                                scored_slot_init_ns_out=scored_prosp_init_ns,
                                 draws=bootstrap_draws,
                                 seed=bootstrap_seed,
                             )
-                            # Retain strictly the Class-4 tags inside the Class-4 section!
-                            all_rows_scored.extend([r for r in c4_res if r["model_tag"].startswith("ref_class4_")])
+                            all_rows_scored.extend(c4_res)
 
     scores_df = pd.DataFrame(all_rows_scored)
     if len(scores_df) > 0:
@@ -797,14 +812,20 @@ def verify_live_blind_test(
     ]
     prosp_days = sorted({ts.strftime("%Y-%m-%d") for ts in prospective_nonempty_in_window})
     prosp_weeks = {ts.tz_localize(None).to_period(BOOTSTRAP_WEEK_FREQ) for ts in prospective_nonempty_in_window}
-    prosp_verified_days = sorted(prospective_verified_days)
+    scored_in_window = sorted(ns for ns in scored_prosp_init_ns if win_start_ts.value <= ns <= obs_cut_ts.value)
+    prosp_verified_days = sorted({
+        ts.strftime("%Y-%m-%d") for ts in pd.to_datetime(scored_in_window, unit="ns", utc=True)
+    })
+    has_in_window_prosp_scores = bool(
+        prosp_verified_days and not scores_df.empty and scores_df["cutoff_mode"].eq("prospective_strict").any()
+    )
     retro_days = sorted({ts.strftime("%Y-%m-%d") for ts in retroactive_cycles})
     retro_weeks = sorted({str(ts.tz_localize(None).to_period(BOOTSTRAP_WEEK_FREQ)) for ts in retroactive_cycles})
 
     n_prosp_days = len(prosp_days)
     elapsed = bool(obs_cut_ts >= win_end_ts)
     covered = bool(ledger_ver.valid and n_prosp_days >= 56)
-    complete = bool(covered and len(prosp_verified_days) >= 56 and len(scores_df) > 0 and elapsed)
+    complete = bool(covered and has_in_window_prosp_scores and len(prosp_verified_days) >= 56 and elapsed)
     calendar_audit = {
         "target_8_week_start_utc": TARGET_8_WEEK_START_UTC,
         "target_8_week_end_utc": TARGET_8_WEEK_END_UTC,

@@ -1696,3 +1696,59 @@ def test_round2_no_poll_inside_two_minute_buffer(monkeypatch, tmp_path, remainin
     assert report["poll_attempts"] == len(calls) == expected_attempts
     assert sleeps == ([5.] if expected_attempts else [])
 
+
+
+@pytest.mark.parametrize("when", ["6D", "2D1ns", "NaT", "absent", "2D"])
+def test_observation_reconciliation_has_its_own_asof_gate(when):
+    cutoff = _T0 + _D("2D")
+    obs = pd.DataFrame([{
+        "station_id": _STN, "valid_time_utc": _T0 + _D("1D"), "obs_first_seen_utc": _T0 + _D("1D"),
+        "obs_t2m_c": 2., "obs_reconciled_ghcnh_c": 9.9, "obs_reconciled_source": "GHCNh",
+    }])
+    if when != "absent":
+        obs["obs_reconciled_utc"] = pd.NaT if when == "NaT" else _T0 + _D(when)
+    result = lv._validate_and_filter_obs(obs, cutoff)
+    assert len(result) == 1 and result.obs_t2m_c.iat[0] == 2.
+    if when == "2D":
+        assert result.obs_reconciled_ghcnh_c.iat[0] == 9.9
+        assert result.obs_reconciled_source.iat[0] == "GHCNh"
+        assert result.obs_reconciled_utc.iat[0] == cutoff
+    else:
+        assert pd.isna(result.obs_reconciled_ghcnh_c.iat[0])
+        assert result.obs_reconciled_source.iat[0] is None
+        assert pd.isna(result.obs_reconciled_utc.iat[0])
+
+
+@pytest.mark.parametrize("models,first_fetch,next_fetch", [
+    (["noaa_aigfs", "dwd_icon_global"], "fetch_noaa_aigfs", "fetch_dwd_icon_global"),
+    (["noaa_gfs"], "fetch_raw_nwp_comparators", "fetch_gfs_extrema_blocks"),
+    (["ecmwf_ifs_hres"], "fetch_raw_nwp_comparators", "fetch_ifs_extrema_steps"),
+    (["ecmwf_ifs_0p1"], "fetch_ecmwf_ifs_0p1", "fetch_ifs_extrema_steps"),
+])
+def test_mid_batch_deadline_flushes_first_fetch_and_stops_before_next(
+    monkeypatch, tmp_path, models, first_fetch, next_fetch,
+):
+    deadline = _T0 + _D("5h45m")
+    now = deadline - _D(seconds=125)
+    paths = resolve_paths(artifacts_dir=tmp_path)
+    calls = []
+
+    def first(*args, **kwargs):
+        nonlocal now
+        calls.append(now)
+        now += _D(seconds=10)
+        return normalize_live_forecasts_v2_df(_mk_wave(342).assign(model_name=models[0]))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail(f"{next_fetch} launched with only {(deadline - now).total_seconds()}s left")
+
+    monkeypatch.setattr(collectors_v2, "utc_now", lambda: now)
+    monkeypatch.setattr(collectors_v2, first_fetch, first)
+    monkeypatch.setattr(collectors_v2, next_fetch, forbidden)
+    merged, report = collectors_v2.collect_cycle_forecasts_v2(
+        _T0, paths=paths, stations_df=pd.DataFrame(), leads=[24], extrema_leads=[48],
+        models=models, poll_until_utc=deadline,
+    )
+    assert calls == [deadline - _D(seconds=125)] and report["poll_attempts"] == 1
+    assert set(report["model_logs"]) == {models[0]}
+    assert merged.model_name.tolist() == pd.read_parquet(paths.live_forecasts_path).model_name.tolist() == [models[0]]

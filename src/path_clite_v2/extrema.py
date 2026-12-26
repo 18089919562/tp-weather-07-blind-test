@@ -40,7 +40,6 @@ from tp07_eval.official_pp.collectors import (
     PayloadArrival,
     ecmwf_payload_arrivals,
     group_timestamp_columns,
-    latest_payload_arrival,
     payload_group_arrivals,
     _fetch_ecmwf_entries_parallel,
     _fetch_ecmwf_index_with_failover,
@@ -57,7 +56,7 @@ from tp07_eval.official_pp.http_utils import (
     validate_single_grib2_message,
 )
 
-from path_clite_v2.schemas import combine_arrivals, forecast_group_arrival, to_utc_ns
+from path_clite_v2.schemas import combine_arrivals, exact_extrema_window_hours, forecast_group_arrival, to_utc_ns
 
 T_EXTREMA_MIN_C: Final[float] = -60.0
 T_EXTREMA_MAX_C: Final[float] = 50.0
@@ -412,8 +411,7 @@ def aggregate_24h_forecast_extrema(
                     inputs = [records[step] for step in steps]
                     group = "t2m" if tx_col == tn_col else "extrema"
                     if group == "extrema" and any(
-                        pd.isna(window := r.get("fc_extrema_window_hours"))
-                        or not math.isfinite(float(window)) or float(window) != float(stride)
+                        exact_extrema_window_hours(r.get("fc_extrema_window_hours")) != stride
                         for r in inputs
                     ):
                         continue
@@ -519,7 +517,7 @@ def fetch_ifs_extrema_steps(
             pdict = {str(e["param"]): vals for e, vals in pairs}
             if reason != "ok" or not want.intersection(pdict):
                 continue
-            groups, (lm_ts, seen_ts) = ecmwf_payload_arrivals([e for e, _ in pairs])
+            groups, _ = ecmwf_payload_arrivals([e for e, _ in pairs])
             stamps = group_timestamp_columns(groups)
 
             done = utc_now()
@@ -527,6 +525,7 @@ def fetch_ifs_extrema_steps(
                 t2 = float(pdict["2t"][i] - 273.15) if "2t" in pdict and np.isfinite(pdict["2t"][i]) else np.nan
                 tx = float(pdict[tx_key][i] - 273.15) if tx_key in pdict and np.isfinite(pdict[tx_key][i]) else np.nan
                 tn = float(pdict[tn_key][i] - 273.15) if tn_key in pdict and np.isfinite(pdict[tn_key][i]) else np.nan
+                lm_ts, seen_ts, tier = groups["t2m" if np.isfinite(t2) else "extrema"]
                 rows.append(
                     {
                         "station_id": str(srow["station_id"]),
@@ -542,6 +541,7 @@ def fetch_ifs_extrema_steps(
                         "forecast_valid_time_utc": vts,
                         "upstream_last_modified_utc": lm_ts,
                         "wall_clock_first_seen_utc": seen_ts,
+                        "availability_tier": tier,
                         **stamps,
                         "collector_fetch_done_utc": done,
                         "missing_reason": "ok",
@@ -638,13 +638,14 @@ def fetch_gfs_extrema_blocks(
 
         vts = pd.Timestamp(init_ts + pd.Timedelta(hours=h)).as_unit("ns")
         done = utc_now()
-        lm_ts, first_seen = latest_payload_arrival(times.values())
-        stamps = group_timestamp_columns(payload_group_arrivals(times))
+        groups = payload_group_arrivals(times)
+        stamps = group_timestamp_columns(groups)
         step_rows: list[dict[str, Any]] = []
         for i, (_, srow) in enumerate(stations_df.iterrows()):
             t2 = float(interp["2t"][i] - 273.15) if "2t" in interp and np.isfinite(interp["2t"][i]) else np.nan
             tx = float(interp["tmax"][i] - 273.15) if "tmax" in interp and np.isfinite(interp["tmax"][i]) else np.nan
             tn = float(interp["tmin"][i] - 273.15) if "tmin" in interp and np.isfinite(interp["tmin"][i]) else np.nan
+            lm_ts, first_seen, tier = groups["t2m" if np.isfinite(t2) else "extrema"]
             step_rows.append(
                 {
                     "station_id": str(srow["station_id"]),
@@ -660,6 +661,7 @@ def fetch_gfs_extrema_blocks(
                     "forecast_valid_time_utc": vts,
                     "upstream_last_modified_utc": lm_ts,
                     "wall_clock_first_seen_utc": first_seen,
+                    "availability_tier": tier,
                     **stamps,
                     "collector_fetch_done_utc": done,
                     "missing_reason": "ok",

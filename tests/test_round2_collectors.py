@@ -25,8 +25,8 @@ STATIONS = pd.DataFrame([{
 STAMPS = {f"{g}_{suffix}" for g in FORECAST_FIELD_GROUPS for suffix in ("first_seen_utc", "upstream_lm_utc")}
 
 
-def _response(url, seen, body=b"GRIB" + bytes(96), *, missing_lm=False, status=206):
-    headers = {} if missing_lm else {"Last-Modified": seen.isoformat()}
+def _response(url, seen, body=b"GRIB" + bytes(96), *, missing_lm=False, status=206, lm=None):
+    headers = {} if missing_lm else {"Last-Modified": (seen if lm is None else lm).isoformat()}
     return HttpResponseRecord(status, body, headers, url, seen, "ok")
 
 
@@ -53,7 +53,7 @@ def test_unified_projection_keeps_optional_group_evidence():
     assert list(partial) == [*pp.UNIFIED_FORECAST_COLUMNS, "wind_first_seen_utc"]
 
 
-def _mock_noaa(monkeypatch, module, *, missing_lm=(), failed=(), index_time=EARLY, times=None):
+def _mock_noaa(monkeypatch, module, *, missing_lm=(), failed=(), index_time=EARLY, times=None, lms=None):
     levels = {
         "TMP": "2 m above ground", "UGRD": "10 m above ground", "VGRD": "10 m above ground",
         "DPT": "2 m above ground", "RH": "2 m above ground", "TCDC": "entire atmosphere",
@@ -73,7 +73,7 @@ def _mock_noaa(monkeypatch, module, *, missing_lm=(), failed=(), index_time=EARL
         var = list(levels)[i]
         seen = (times or {}).get(var, EARLY if var == "TMP" else LATE)
         body = b"GRIB" + bytes([i]) + bytes(95)
-        return _response(url, seen, body, missing_lm=var in missing_lm)
+        return _response(url, seen, body, missing_lm=var in missing_lm, lm=(lms or {}).get(var))
 
     def decode(body, *args):
         if list(levels)[body[4]] in failed:
@@ -262,15 +262,18 @@ def test_native_block_waits_for_last_decoded_extremum(monkeypatch, provider, ste
     row = data.iloc[0]
     assert row.fc_extrema_window_hours == stride
     assert row.t2m_first_seen_utc == row.t2m_upstream_lm_utc == EARLY
-    assert row.wall_clock_first_seen_utc == row.extrema_first_seen_utc == LATE
+    assert row.wall_clock_first_seen_utc == row.upstream_last_modified_utc == EARLY
+    assert row.extrema_first_seen_utc == LATE
     assert pd.isna(row.aux_first_seen_utc) and pd.isna(row.wind_first_seen_utc)
     if missing:
-        assert pd.isna(row.extrema_upstream_lm_utc) and pd.isna(row.upstream_last_modified_utc)
+        assert pd.isna(row.extrema_upstream_lm_utc)
     else:
-        assert row.extrema_upstream_lm_utc == row.upstream_last_modified_utc == LATE
+        assert row.extrema_upstream_lm_utc == LATE
     data = normalize_live_forecasts_v2_df(data)
-    assert apply_cutoff_gate(data, INIT, "fast", STRICT).admitted_df.empty
-    assert apply_cutoff_gate(data, INIT, "full", STRICT).admitted_df.empty == missing
+    for channel in ("fast", "full"):
+        admitted = apply_cutoff_gate(data, INIT, channel, STRICT).admitted_df
+        assert len(admitted) == 1 and admitted.forecast_t2m_c.notna().all()
+        assert admitted[["fc_tmax_c", "fc_tmin_c"]].isna().eq(channel == "fast" or missing).all().all()
 
 
 def test_gfs_extrema_without_tmp_never_reuses_index_time(monkeypatch):
@@ -365,3 +368,78 @@ def test_single_response_mosmix_and_open_meteo_group_stamps(monkeypatch):
     assert pd.isna(row.wind_upstream_lm_utc) and pd.isna(row.t2m_upstream_lm_utc)
     assert row.wind_availability_tier == "live_late_catchup"
 
+
+STALE_LM = INIT + pd.Timedelta("3h")
+FRESH_LM = INIT + pd.Timedelta("5h40m")
+VERIFIED = "live_wallclock_verified"
+CATCHUP = "live_late_catchup"
+
+
+def test_payload_tier_exact_boundaries_and_monotone_nested_merges():
+    for lag in (pd.Timedelta("-120s"), pd.Timedelta("3600s")):
+        assert pp.classify_payload_tier(EARLY - lag, EARLY) == VERIFIED
+    for lag in (pd.Timedelta("-120s") - pd.Timedelta("1ns"), pd.Timedelta("3600s") + pd.Timedelta("1ns")):
+        assert pp.classify_payload_tier(EARLY - lag, EARLY) == CATCHUP
+    assert pp.classify_payload_tier(pd.NaT, EARLY) == pp.classify_payload_tier(EARLY, pd.NaT) == CATCHUP
+    mixed = pp.latest_payload_arrival([(STALE_LM, EARLY), (FRESH_LM, EARLY)])
+    assert mixed == (FRESH_LM, EARLY, CATCHUP)
+    assert pp.latest_payload_arrival([mixed, (FRESH_LM, EARLY)]) == mixed
+    assert pp.latest_payload_arrival([mixed, (FRESH_LM, EARLY, "live_unavailable")])[2] == "live_unavailable"
+    empty = pp.latest_payload_arrival([])
+    assert pd.isna(empty[0]) and pd.isna(empty[1]) and empty[2] is None
+    stamps = pp.group_timestamp_columns(pp.payload_group_arrivals({}))
+    assert all(stamps[f"{g}_availability_tier"] is None for g in FORECAST_FIELD_GROUPS)
+
+
+def test_stale_naefs_mean_cannot_be_promoted_by_fresh_median_or_spread(monkeypatch):
+    def request(session, method, url, **kwargs):
+        return _response(url, EARLY, lm=STALE_LM if "naefs_geavg." in url else FRESH_LM)
+
+    monkeypatch.setattr(pp, "request_with_retry", request)
+    monkeypatch.setattr(pp, "decode_naefs_grib2_bytes", lambda *a, **k: {"2t": np.array([2.5]), "10si": np.array([3.])})
+    raw = pp.fetch_naefs_bc(STATIONS, INIT, [24], stats=["geavg", "ge50pt", "gespr"], session=object())
+    avg = raw.loc[raw.model_name.eq("naefs_bc_geavg")]
+    assert len(avg) == 1 and avg.fc_t2m_p50_c.iat[0] == 2.5
+    assert avg.t2m_upstream_lm_utc.iat[0] == avg.wind_upstream_lm_utc.iat[0] == FRESH_LM
+    assert avg.availability_tier.iat[0] == avg.t2m_availability_tier.iat[0] == avg.wind_availability_tier.iat[0] == CATCHUP
+    for channel in ("fast", "full"):
+        assert apply_cutoff_gate(avg, INIT, channel, STRICT).admitted_df.empty
+
+
+@pytest.mark.parametrize("module", [pp, v2])
+@pytest.mark.parametrize("stale", ["TMP", "UGRD"])
+def test_stale_noaa_component_cannot_be_promoted_by_fresh_sibling(monkeypatch, module, stale):
+    times = dict.fromkeys(["TMP", "UGRD", "VGRD"], EARLY)
+    lms = {var: STALE_LM if var == stale else FRESH_LM for var in times}
+    _mock_noaa(monkeypatch, module, times=times, lms=lms)
+    data = _raw("noaa_gfs") if module is pp else v2.fetch_noaa_aigfs(STATIONS, INIT, [24], session=object())
+    for frame in (data, normalize_live_forecasts_v2_df(data)):
+        row = frame.iloc[0]
+        assert row.fc_wind_ms == 5.0 and row.wind_upstream_lm_utc == FRESH_LM
+        assert row.t2m_availability_tier == row.availability_tier == (CATCHUP if stale == "TMP" else VERIFIED)
+        assert row.wind_availability_tier == (CATCHUP if stale == "UGRD" else VERIFIED)
+    for channel in ("fast", "full"):
+        admitted = apply_cutoff_gate(data, INIT, channel, STRICT).admitted_df
+        if stale == "TMP":
+            assert admitted.empty
+        else:
+            assert admitted.forecast_t2m_c.tolist() == pytest.approx([2.0])
+            assert admitted[list(FORECAST_FIELD_GROUPS["wind"])].isna().all().all()
+
+
+@pytest.mark.parametrize("with_tmp", [True, False])
+def test_stale_gfs_tmax_cannot_be_promoted_by_fresh_tmin(monkeypatch, with_tmp):
+    _mock_noaa(monkeypatch, extrema, failed=() if with_tmp else ("TMP",),
+               times=dict.fromkeys(["TMP", "TMAX", "TMIN"], EARLY),
+               lms={"TMP": FRESH_LM, "TMAX": STALE_LM, "TMIN": FRESH_LM})
+    data = extrema.fetch_gfs_extrema_blocks(STATIONS, INIT, [24], session=object())
+    row = data.iloc[0]
+    assert row.extrema_upstream_lm_utc == FRESH_LM and row.extrema_availability_tier == CATCHUP
+    assert row.availability_tier == (VERIFIED if with_tmp else CATCHUP)
+    assert row.t2m_availability_tier == (VERIFIED if with_tmp else None)
+    for channel in ("fast", "full"):
+        gate = apply_cutoff_gate(data, INIT, channel, STRICT)
+        assert gate.audit_df[["fc_tmax_c", "fc_tmin_c", "fc_extrema_window_hours"]].isna().all().all()
+        assert gate.admitted_df.empty == (not with_tmp)
+        if with_tmp:
+            assert gate.admitted_df.forecast_t2m_c.tolist() == pytest.approx([2.0])

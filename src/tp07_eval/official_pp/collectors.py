@@ -51,7 +51,6 @@ from tp07_eval.official_pp.http_utils import (
     HttpResponseRecord,
     bilinear_sample_regular_ll,
     build_http_session,
-    classify_availability_tier,
     decode_regular_ll_grib2_message,
     haversine_km,
     normalize_cloud_pct,
@@ -175,40 +174,60 @@ GROUP_PROVENANCE_COLUMNS: Final[tuple[str, ...]] = tuple(
     for group in _GROUPS
     for suffix in ("upstream_lm_utc", "first_seen_utc", "effective_avail_utc", "availability_tier")
 )
-PayloadArrival = tuple[pd.Timestamp, pd.Timestamp]
+ClassifiedArrival = tuple[pd.Timestamp, pd.Timestamp, str | None]
+PayloadArrival = tuple[pd.Timestamp, pd.Timestamp] | ClassifiedArrival
+_TIER_RANK = {"live_wallclock_verified": 0, "live_late_catchup": 1, "live_unavailable": 2}
 
 
-def latest_payload_arrival(arrivals: Iterable[PayloadArrival]) -> PayloadArrival:
-    """A group is only as early as its last input. Unknown times stay unknown."""
+def classify_payload_tier(
+    lm: pd.Timestamp, seen: pd.Timestamp, prior_tier: str | None = None,
+) -> str:
+    """Classify a single receipt without lifting a restriction from an earlier merge."""
+    if prior_tier == "live_unavailable":
+        return "live_unavailable"
+    if prior_tier in (None, "live_wallclock_verified") and pd.notna(lm) and pd.notna(seen):
+        if pd.Timedelta(seconds=-120) <= seen - lm <= pd.Timedelta(seconds=3600):
+            return "live_wallclock_verified"
+    return "live_late_catchup"
+
+
+def latest_payload_arrival(arrivals: Iterable[PayloadArrival]) -> ClassifiedArrival:
+    """Classify before taking maxima, which can hide the lag of a stale input."""
     items = list(arrivals)
     if not items:
-        return pd.NaT, pd.NaT
-    lms, seens = zip(*items)
+        return pd.NaT, pd.NaT, None
+    weakest = max((classify_payload_tier(*item) for item in items), key=_TIER_RANK.__getitem__)
+    lms = [item[0] for item in items]
+    seens = [item[1] for item in items]
     return (
         max(lms) if all(pd.notna(t) for t in lms) else pd.NaT,
         max(seens) if all(pd.notna(t) for t in seens) else pd.NaT,
+        weakest,
     )
 
 
-def payload_group_arrivals(times: Mapping[str, PayloadArrival]) -> dict[str, PayloadArrival]:
+def payload_group_arrivals(times: Mapping[str, PayloadArrival]) -> dict[str, ClassifiedArrival]:
     """Group decoded parameters, requiring both vector components for wind."""
-    def latest(*keys: str) -> PayloadArrival:
+    def latest(*keys: str) -> ClassifiedArrival:
         return latest_payload_arrival(times[k] for k in keys if k in times)
 
     return {
         "t2m": latest("2t"),
-        "wind": latest("10u", "10v") if "10u" in times and "10v" in times else (pd.NaT, pd.NaT),
+        "wind": latest("10u", "10v") if "10u" in times and "10v" in times else latest(),
         "extrema": latest("tmax", "tmin", "mx2t3", "mn2t3", "mx2t6", "mn2t6"),
         "aux": latest("2d", "rh", "tcc", "sp"),
     }
 
 
-def group_timestamp_columns(arrivals: Mapping[str, PayloadArrival]) -> dict[str, pd.Timestamp]:
+def group_timestamp_columns(arrivals: Mapping[str, PayloadArrival]) -> dict[str, Any]:
     stamps = {}
     for group in _GROUPS:
-        lm, seen = arrivals.get(group, (pd.NaT, pd.NaT))
+        arrival = arrivals.get(group, (pd.NaT, pd.NaT, None))
+        lm, seen = arrival[:2]
+        empty = len(arrival) == 3 and arrival[2] is None and pd.isna(lm) and pd.isna(seen)
         stamps[f"{group}_upstream_lm_utc"] = lm
         stamps[f"{group}_first_seen_utc"] = seen
+        stamps[f"{group}_availability_tier"] = None if empty else classify_payload_tier(*arrival)
     return stamps
 
 
@@ -482,8 +501,14 @@ def normalize_unified_forecast_df(rows_or_df: list[dict[str, Any]] | pd.DataFram
     for col in _BOOL_COLS:
         df[col] = df[col].fillna(False).astype(bool)
     df["provenance_class_code"] = pd.to_numeric(df["provenance_class_code"], errors="coerce").fillna(1).astype(np.int8)
-    for col in ("forecast_lead_hours", "fc_extrema_window_hours", "n_members"):
+    for col in ("forecast_lead_hours", "n_members"):
         df[col] = pd.to_numeric(df[col], errors="coerce").round().astype("Int16")
+    windows = df["fc_extrema_window_hours"]
+    numeric = pd.to_numeric(windows, errors="coerce")
+    valid = ~windows.map(lambda v: isinstance(v, (bool, np.bool_))) & numeric.map(
+        lambda v: pd.notna(v) and float(v).is_integer()
+    )
+    df["fc_extrema_window_hours"] = numeric.where(valid).astype("Int16")
     for col in _FLOAT_COLS:
         df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
     for col in _STR_COLS:
@@ -625,8 +650,9 @@ def _make_base_row(
     is_spread: bool = False,
     group_arrivals: Mapping[str, PayloadArrival] | None = None,
 ) -> dict[str, Any]:
+    stamps = group_timestamp_columns(group_arrivals or {})
     return {
-        **group_timestamp_columns(group_arrivals or {}),
+        **stamps,
         "station_id": str(station_row["station_id"]),
         "model_name": model_name,
         "model_short": model_short,
@@ -641,7 +667,10 @@ def _make_base_row(
         "upstream_last_modified_utc": upstream_lm,
         "wall_clock_first_seen_utc": first_seen,
         "collector_fetch_done_utc": fetch_done,
-        "availability_tier": classify_availability_tier(upstream_lm, first_seen, missing_reason),
+        "availability_tier": (
+            classify_payload_tier(upstream_lm, first_seen, stamps["t2m_availability_tier"])
+            if missing_reason == "ok" else "live_unavailable"
+        ),
         "missing_reason": missing_reason,
         "latitude": float(station_row["latitude"]),
         "longitude": float(station_row["longitude"]),
@@ -1417,11 +1446,11 @@ def fetch_naefs_bc(
                             if np.isfinite(value):
                                 r[column] = value
                                 arrival = stat_times[stat]
-                                groups[group] = latest_payload_arrival([groups[group], arrival]) if group in groups else arrival
-                        lm, seen = latest_payload_arrival(groups.values())
+                                groups[group] = latest_payload_arrival([groups.get(group, stat_times[st]), arrival])
+                        lm, seen, tier = latest_payload_arrival(groups.values())
                         r["upstream_last_modified_utc"] = lm
                         r["wall_clock_first_seen_utc"] = seen
-                        r["availability_tier"] = classify_availability_tier(lm, seen, row_reason)
+                        r["availability_tier"] = tier
                     r.update(group_timestamp_columns(groups))
                 rows.append(r)
 
@@ -1540,7 +1569,7 @@ def _fetch_ecmwf_index_with_failover(
 
 def ecmwf_payload_arrivals(
     entries: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, PayloadArrival], PayloadArrival]:
+) -> tuple[dict[str, ClassifiedArrival], ClassifiedArrival]:
     """Collect all contributing chunks, pairing wind components within each member."""
     wind_members = {
         key: {str(e.get("number", "0")) for e in entries if e["param"] == key}
@@ -1562,9 +1591,9 @@ def ecmwf_payload_arrivals(
 
 def _ecmwf_forecast_arrivals(
     entries: Sequence[Mapping[str, Any]], failure_seen: pd.Timestamp,
-) -> tuple[dict[str, PayloadArrival], pd.Timestamp, pd.Timestamp]:
+) -> tuple[dict[str, ClassifiedArrival], pd.Timestamp, pd.Timestamp]:
     groups, all_chunks = ecmwf_payload_arrivals(entries)
-    lm, seen = groups["t2m"] if any(e["param"] == "2t" for e in entries) else all_chunks
+    lm, seen, _ = groups["t2m"] if any(e["param"] == "2t" for e in entries) else all_chunks
     return groups, lm, seen if entries else failure_seen
 
 

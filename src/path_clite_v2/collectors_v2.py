@@ -192,7 +192,7 @@ def _build_rows_for_lead(
     wind_ms: np.ndarray | None = None,
     sp_hpa: np.ndarray | None = None,
     grid_elev: np.ndarray | None = None,
-    group_arrivals: Mapping[str, tuple[pd.Timestamp, pd.Timestamp]] | None = None,
+    group_arrivals: Mapping[str, PayloadArrival] | None = None,
 ) -> pd.DataFrame:
     vts = pd.Timestamp(init_ts + pd.Timedelta(hours=int(lead_h))).as_unit("ns")
     stamps = group_timestamp_columns(group_arrivals or {})
@@ -222,6 +222,7 @@ def _build_rows_for_lead(
                 "forecast_valid_time_utc": vts,
                 "upstream_last_modified_utc": upstream_lm,
                 "wall_clock_first_seen_utc": first_seen,
+                "availability_tier": stamps["t2m_availability_tier"] if missing_reason == "ok" else "live_unavailable",
                 **stamps,
                 "collector_fetch_done_utc": fetch_done,
                 "missing_reason": missing_reason,
@@ -968,7 +969,6 @@ def collect_cycle_forecasts_v2(
 
     attempt_num = 0
     all_wind_audits: list[dict[str, Any]] = []
-    collected_parts: list[pd.DataFrame] = []
     model_logs: dict[str, Any] = {}
 
     def _existing_ok_leads(model_name: str, check_init: pd.Timestamp, *, require_extrema: bool = False) -> set[int]:
@@ -991,222 +991,205 @@ def collect_cycle_forecasts_v2(
         except Exception:
             return set()
 
-    try:
-        while True:
-            # Check absolute time even before the first attempt and after oversleep.
-            if poll_deadline is not None:
-                rem_s = (poll_deadline - utc_now()).total_seconds()
-                if rem_s <= 120.0:
-                    break
-            attempt_num += 1
-            batch_parts: list[pd.DataFrame] = []
-            still_missing_404 = False
+    def _deadline_exceeded() -> bool:
+        return poll_deadline is not None and (poll_deadline - utc_now()).total_seconds() <= 120.0
 
-            # 1. DWD MOSMIX_L (causal cycle init - 3h; single <10KB KMZ per station covers all 247h incl. 12h TX/TN!)
-            if "dwd_mosmix_l" in model_group and init_ts.hour in (0, 12):
-                mos_cycle = pair_mosmix_cycle_for_init(init_ts)
-                # Build required valid_times: main leads + 12h extrema anchor leads (L-12, L)
-                mos_leads_needed = sorted(
-                    set(lead_list) | {L - 12 for L in ext_lead_list if L - 12 >= 6} | set(ext_lead_list)
-                )
-                done_mos = _existing_ok_leads("dwd_mosmix_l", mos_cycle)
-                mos_valid_times = [
-                    pd.Timestamp(init_ts + pd.Timedelta(hours=lh)).as_unit("ns")
-                    for lh in mos_leads_needed
-                    if (lh + 3) not in done_mos
-                ]
-                if mos_valid_times:
-                    try:
-                        df_mos = fetch_dwd_mosmix(
-                            stns,
-                            cycle_utc=mos_cycle,
-                            valid_times_utc=mos_valid_times,
-                            include_prefix_matches=False,
-                            available_wmos=MOSMIX_24_EXACT_WMO_IDS,
-                            max_workers=workers,
-                            session=sess,
-                        )
-                        if len(df_mos) > 0:
-                            batch_parts.append(normalize_live_forecasts_v2_df(df_mos))
-                            if (df_mos["missing_reason"] == "http_404_not_published").all():
-                                still_missing_404 = True
-                        model_logs["dwd_mosmix_l"] = {"rows": int(len(df_mos)), "mos_cycle": format_utc_iso(mos_cycle)}
-                    except Exception as exc:
-                        model_logs["dwd_mosmix_l"] = {"error": str(exc)}
+    def _pending_leads(model: str, leads: Sequence[int], *, require_extrema: bool = False) -> list[int]:
+        done = _existing_ok_leads(model, init_ts, require_extrema=require_extrema)
+        return [lead for lead in leads if lead not in done]
 
-            # 2. Raw NWP comparators via M4 (ecmwf_aifs_single, ecmwf_ifs_hres, noaa_gfs, noaa_gefs_avg)
-            raw_m4_models = [
-                m for m in ("ecmwf_aifs_single", "ecmwf_ifs_hres", "noaa_gfs", "noaa_gefs_avg") if m in model_group
+    def _collect_batch(batch_parts: list[pd.DataFrame]) -> bool:
+        """Return whether to poll again. The caller flushes partial batches on every deadline exit."""
+        still_missing_404 = False
+
+        # 1. DWD MOSMIX_L (causal cycle init - 3h; single <10KB KMZ per station covers all 247h incl. 12h TX/TN!)
+        if "dwd_mosmix_l" in model_group and init_ts.hour in (0, 12):
+            mos_cycle = pair_mosmix_cycle_for_init(init_ts)
+            # Build required valid_times: main leads + 12h extrema anchor leads (L-12, L)
+            mos_leads_needed = sorted(
+                set(lead_list) | {L - 12 for L in ext_lead_list if L - 12 >= 6} | set(ext_lead_list)
+            )
+            done_mos = _existing_ok_leads("dwd_mosmix_l", mos_cycle)
+            mos_valid_times = [
+                pd.Timestamp(init_ts + pd.Timedelta(hours=lh)).as_unit("ns")
+                for lh in mos_leads_needed
+                if (lh + 3) not in done_mos
             ]
-            for rm in raw_m4_models:
-                sub_steps = required_extrema_substeps_for_model(rm, ext_lead_list) if ext_lead_list else []
-                # For IFS, fetch main leads via M4 and intermediate 3h/6h extrema steps via fetch_ifs_extrema_steps
-                if rm == "ecmwf_ifs_hres":
-                    want_main = [lh for lh in lead_list if lh not in _existing_ok_leads(rm, init_ts)]
-                    if want_main:
-                        df_r = fetch_raw_nwp_comparators(
-                            stns, init_ts, want_main, models=(rm,), max_workers=workers, session=sess
-                        )
-                        if len(df_r) > 0:
-                            batch_parts.append(normalize_live_forecasts_v2_df(df_r))
-                            if (df_r["missing_reason"] == "http_404_not_published").any():
-                                still_missing_404 = True
-                    want_ext = [s for s in sub_steps if s not in _existing_ok_leads(rm, init_ts, require_extrema=True)]
-                    if want_ext:
-                        df_ix = fetch_ifs_extrema_steps(
-                            stns, init_ts, want_ext, resolution="0p25", max_workers=workers, session=sess
-                        )
-                        if len(df_ix) > 0:
-                            batch_parts.append(normalize_live_forecasts_v2_df(df_ix))
-                    model_logs[rm] = {"main_queried": want_main, "extrema_steps_queried": want_ext}
-                elif rm == "noaa_gfs":
-                    want_main = [lh for lh in lead_list if lh not in _existing_ok_leads(rm, init_ts)]
-                    if want_main:
-                        df_r = fetch_raw_nwp_comparators(
-                            stns, init_ts, want_main, models=(rm,), max_workers=workers, session=sess
-                        )
-                        if len(df_r) > 0:
-                            batch_parts.append(normalize_live_forecasts_v2_df(df_r))
-                            if (df_r["missing_reason"] == "http_404_not_published").any():
-                                still_missing_404 = True
-                    want_ext = [s for s in sub_steps if s not in _existing_ok_leads(rm, init_ts, require_extrema=True)]
-                    if want_ext:
-                        df_gx = fetch_gfs_extrema_blocks(stns, init_ts, want_ext, max_workers=workers, session=sess)
-                        if len(df_gx) > 0:
-                            batch_parts.append(normalize_live_forecasts_v2_df(df_gx))
-                    model_logs[rm] = {"main_queried": want_main, "extrema_blocks_queried": want_ext}
-                else:
-                    # ecmwf_aifs_single, noaa_gefs_avg: include 6h intermediate leads for discrete_6h_t2m_maxmin
-                    all_l = sorted(set(lead_list) | set(sub_steps))
-                    want_l = [lh for lh in all_l if lh not in _existing_ok_leads(rm, init_ts)]
-                    if want_l:
-                        df_r = fetch_raw_nwp_comparators(
-                            stns, init_ts, want_l, models=(rm,), max_workers=workers, session=sess
-                        )
-                        if len(df_r) > 0:
-                            batch_parts.append(normalize_live_forecasts_v2_df(df_r))
-                            if (df_r["missing_reason"] == "http_404_not_published").any():
-                                still_missing_404 = True
-                    model_logs[rm] = {"leads_queried": want_l}
-
-            # 3. Standalone NOAA AI-GFS
-            if "noaa_aigfs" in model_group:
-                sub_s = required_extrema_substeps_for_model("noaa_aigfs", ext_lead_list) if ext_lead_list else []
-                all_l = sorted(set(lead_list) | set(sub_s))
-                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("noaa_aigfs", init_ts)]
-                if want_l:
-                    df_ag = fetch_noaa_aigfs(stns, init_ts, want_l, max_workers=workers, session=sess)
-                    if len(df_ag) > 0:
-                        batch_parts.append(df_ag)
-                        if (df_ag["missing_reason"] == "http_404_not_published").any():
-                            still_missing_404 = True
-                model_logs["noaa_aigfs"] = {"leads_queried": want_l}
-
-            # 4. Standalone DWD ICON Global (DWD v1 + OM S3 failover)
-            if "dwd_icon_global" in model_group:
-                sub_s = required_extrema_substeps_for_model("dwd_icon_global", ext_lead_list) if ext_lead_list else []
-                all_l = sorted(set(lead_list) | set(sub_s))
-                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("dwd_icon_global", init_ts)]
-                if want_l:
-                    df_ic = fetch_dwd_icon_global(stns, init_ts, want_l, max_workers=workers, session=sess)
-                    if len(df_ic) > 0:
-                        batch_parts.append(df_ic)
-                        if (df_ic["missing_reason"] == "http_404_not_published").any():
-                            still_missing_404 = True
-                model_logs["dwd_icon_global"] = {"leads_queried": want_l}
-
-            # 5. Standalone CMA GRAPES Global (OM S3; >120h -> lead_unsupported)
-            if "cma_grapes_global" in model_group:
-                sub_s = required_extrema_substeps_for_model("cma_grapes_global", ext_lead_list) if ext_lead_list else []
-                all_l = sorted(set(lead_list) | set(sub_s))
-                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("cma_grapes_global", init_ts)]
-                if want_l:
-                    df_cm = fetch_cma_grapes_global(stns, init_ts, want_l, max_workers=workers, session=sess)
-                    if len(df_cm) > 0:
-                        batch_parts.append(df_cm)
-                        if (df_cm["missing_reason"] == "http_404_not_published").any():
-                            still_missing_404 = True
-                model_logs["cma_grapes_global"] = {"leads_queried": want_l}
-
-            # 6. Official PP: NAEFS BC (`geavg`, `ge50pt`, `gespr`)
-            if "naefs_bc" in model_group:
-                sub_s = required_extrema_substeps_for_model("naefs_bc_geavg", ext_lead_list) if ext_lead_list else []
-                all_l = sorted(set(lead_list) | set(sub_s))
-                want_l = [lh for lh in all_l if lh not in _existing_ok_leads("naefs_bc_geavg", init_ts)]
-                if want_l:
-                    df_nf = fetch_naefs_bc(
-                        stns, init_ts, want_l, stats=("geavg", "ge50pt", "gespr"), max_workers=workers, session=sess
-                    )
-                    if len(df_nf) > 0:
-                        batch_parts.append(normalize_live_forecasts_v2_df(df_nf))
-                        if (df_nf["missing_reason"] == "http_404_not_published").any():
-                            still_missing_404 = True
-                model_logs["naefs_bc"] = {"leads_queried": want_l}
-
-            # 7. Official High-Res: ECMWF IFS 0.1° HRES (+ optional 3h/6h extrema steps)
-            if "ecmwf_ifs_0p1" in model_group:
-                want_main = [lh for lh in lead_list if lh not in _existing_ok_leads("ecmwf_ifs_0p1_hres", init_ts)]
-                if want_main:
-                    df_i01 = fetch_ecmwf_ifs_0p1(
+            if mos_valid_times:
+                if _deadline_exceeded():
+                    return False
+                try:
+                    df_mos = fetch_dwd_mosmix(
                         stns,
-                        init_ts,
-                        want_main,
-                        include_ens=include_ifs_0p1_ens,
-                        fetch_orography=False,
+                        cycle_utc=mos_cycle,
+                        valid_times_utc=mos_valid_times,
+                        include_prefix_matches=False,
+                        available_wmos=MOSMIX_24_EXACT_WMO_IDS,
                         max_workers=workers,
                         session=sess,
                     )
-                    if len(df_i01) > 0:
-                        batch_parts.append(normalize_live_forecasts_v2_df(df_i01))
-                        if (df_i01["missing_reason"] == "http_404_not_published").any():
+                    if len(df_mos) > 0:
+                        batch_parts.append(normalize_live_forecasts_v2_df(df_mos))
+                        if (df_mos["missing_reason"] == "http_404_not_published").all():
                             still_missing_404 = True
-                # IFS 0p1 publishes ~+9.6h (full channel only, where valid <= init+10h excludes 3/6/9h sub-steps),
-                # so Day-1 (L=24h) cannot pass the full-channel post-valid guard; fetch usable L >= 48h (48, 72h)
-                # native 3h/6h mx2t3/mn2t3 sub-steps instead (0 wasted Range-GETs on unusable 3..9h steps)!
-                i01_ext = [L for L in ext_lead_list if L >= 48]
-                sub_s = required_extrema_substeps_for_model("ecmwf_ifs_0p1_hres", i01_ext) if i01_ext else []
-                want_ext = [s for s in sub_s if s not in _existing_ok_leads("ecmwf_ifs_0p1_hres", init_ts, require_extrema=True)]
-                if want_ext:
-                    df_i01x = fetch_ifs_extrema_steps(
-                        stns, init_ts, want_ext, resolution="0p1", max_workers=workers, session=sess
-                    )
-                    if len(df_i01x) > 0:
-                        batch_parts.append(normalize_live_forecasts_v2_df(df_i01x))
-                model_logs["ecmwf_ifs_0p1"] = {"main_queried": want_main, "extrema_steps_queried": want_ext}
+                    model_logs["dwd_mosmix_l"] = {"rows": int(len(df_mos)), "mos_cycle": format_utc_iso(mos_cycle)}
+                except Exception as exc:
+                    model_logs["dwd_mosmix_l"] = {"error": str(exc)}
 
-            # 8. Official AI Ensemble: ECMWF AIFS-ENS (51 members x 3 fields -> query canonical leads for fast CI budget)
-            if "ecmwf_aifs_ens" in model_group:
-                want_l = [lh for lh in lead_list if lh not in _existing_ok_leads("ecmwf_aifs_ens_mean", init_ts)]
-                if want_l:
-                    df_ae = fetch_ecmwf_aifs_ens(
-                        stns, init_ts, want_l, fetch_orography=False, max_workers=workers, session=sess
+        # 2. Raw NWP comparators. IFS and GFS have a second, independent extrema fetch.
+        for rm in ("ecmwf_aifs_single", "ecmwf_ifs_hres", "noaa_gfs", "noaa_gefs_avg"):
+            if rm not in model_group:
+                continue
+            sub_steps = required_extrema_substeps_for_model(rm, ext_lead_list)
+            native = rm in ("ecmwf_ifs_hres", "noaa_gfs")
+            main = lead_list if native else sorted(set(lead_list) | set(sub_steps))
+            want_main = _pending_leads(rm, main)
+            if want_main:
+                if _deadline_exceeded():
+                    return False
+                df_r = fetch_raw_nwp_comparators(
+                    stns, init_ts, want_main, models=(rm,), max_workers=workers, session=sess
+                )
+                if len(df_r) > 0:
+                    batch_parts.append(normalize_live_forecasts_v2_df(df_r))
+                    if (df_r["missing_reason"] == "http_404_not_published").any():
+                        still_missing_404 = True
+            if not native:
+                model_logs[rm] = {"leads_queried": want_main}
+                continue
+            model_logs[rm] = {"main_queried": want_main}
+            want_ext = _pending_leads(rm, sub_steps, require_extrema=True)
+            if want_ext:
+                if _deadline_exceeded():
+                    return False
+                if rm == "ecmwf_ifs_hres":
+                    df_ext = fetch_ifs_extrema_steps(
+                        stns, init_ts, want_ext, resolution="0p25", max_workers=workers, session=sess
                     )
-                    if len(df_ae) > 0:
-                        batch_parts.append(normalize_live_forecasts_v2_df(df_ae))
-                        if (df_ae["missing_reason"] == "http_404_not_published").any():
-                            still_missing_404 = True
-                model_logs["ecmwf_aifs_ens"] = {"leads_queried": want_l}
+                else:
+                    df_ext = fetch_gfs_extrema_blocks(stns, init_ts, want_ext, max_workers=workers, session=sess)
+                if len(df_ext) > 0:
+                    batch_parts.append(normalize_live_forecasts_v2_df(df_ext))
+            log_key = "extrema_steps_queried" if rm == "ecmwf_ifs_hres" else "extrema_blocks_queried"
+            model_logs[rm][log_key] = want_ext
 
-            # 9. Strictly Segregated Class-4 Open-Meteo DEM Ref (non-fatal on HTTP 429!)
-            if include_open_meteo_class4:
-                want_om = [lh for lh in lead_list if lh not in _existing_ok_leads("open_meteo_dem_ecmwf_ifs025", init_ts)]
-                if want_om:
-                    try:
-                        df_om = fetch_open_meteo_dem_ref(stns, init_ts, want_om, session=ipv4_sess)
-                        if len(df_om) > 0:
-                            batch_parts.append(normalize_live_forecasts_v2_df(df_om))
-                        model_logs["open_meteo_dem_ref"] = {
-                            "rows": int(len(df_om)),
-                            "reasons": sorted(set(df_om["missing_reason"].astype(str))) if len(df_om) else [],
-                        }
-                    except Exception as exc:
-                        model_logs["open_meteo_dem_ref"] = {"non_fatal_error": str(exc)}
+        # 3–5. Standalone models include intermediate leads for discrete extrema.
+        for model, fetch in (
+            ("noaa_aigfs", fetch_noaa_aigfs),
+            ("dwd_icon_global", fetch_dwd_icon_global),
+            ("cma_grapes_global", fetch_cma_grapes_global),
+        ):
+            if model not in model_group:
+                continue
+            sub_steps = required_extrema_substeps_for_model(model, ext_lead_list)
+            want_l = _pending_leads(model, sorted(set(lead_list) | set(sub_steps)))
+            if want_l:
+                if _deadline_exceeded():
+                    return False
+                frame = fetch(stns, init_ts, want_l, max_workers=workers, session=sess)
+                if len(frame) > 0:
+                    batch_parts.append(frame)
+                    if (frame["missing_reason"] == "http_404_not_published").any():
+                        still_missing_404 = True
+            model_logs[model] = {"leads_queried": want_l}
+
+        # 6. Official PP: NAEFS BC (`geavg`, `ge50pt`, `gespr`)
+        if "naefs_bc" in model_group:
+            sub_s = required_extrema_substeps_for_model("naefs_bc_geavg", ext_lead_list) if ext_lead_list else []
+            all_l = sorted(set(lead_list) | set(sub_s))
+            want_l = _pending_leads("naefs_bc_geavg", all_l)
+            if want_l:
+                if _deadline_exceeded():
+                    return False
+                df_nf = fetch_naefs_bc(
+                    stns, init_ts, want_l, stats=("geavg", "ge50pt", "gespr"), max_workers=workers, session=sess
+                )
+                if len(df_nf) > 0:
+                    batch_parts.append(normalize_live_forecasts_v2_df(df_nf))
+                    if (df_nf["missing_reason"] == "http_404_not_published").any():
+                        still_missing_404 = True
+            model_logs["naefs_bc"] = {"leads_queried": want_l}
+
+        # 7. Official High-Res: ECMWF IFS 0.1° HRES (+ optional 3h/6h extrema steps)
+        if "ecmwf_ifs_0p1" in model_group:
+            want_main = _pending_leads("ecmwf_ifs_0p1_hres", lead_list)
+            if want_main:
+                if _deadline_exceeded():
+                    return False
+                df_i01 = fetch_ecmwf_ifs_0p1(
+                    stns,
+                    init_ts,
+                    want_main,
+                    include_ens=include_ifs_0p1_ens,
+                    fetch_orography=False,
+                    max_workers=workers,
+                    session=sess,
+                )
+                if len(df_i01) > 0:
+                    batch_parts.append(normalize_live_forecasts_v2_df(df_i01))
+                    if (df_i01["missing_reason"] == "http_404_not_published").any():
+                        still_missing_404 = True
+            model_logs["ecmwf_ifs_0p1"] = {"main_queried": want_main}
+            # IFS 0p1 publishes ~+9.6h (full channel only, where valid <= init+10h excludes 3/6/9h sub-steps),
+            # so Day-1 (L=24h) cannot pass the full-channel post-valid guard; fetch usable L >= 48h (48, 72h)
+            # native 3h/6h mx2t3/mn2t3 sub-steps instead (0 wasted Range-GETs on unusable 3..9h steps)!
+            i01_ext = [L for L in ext_lead_list if L >= 48]
+            sub_s = required_extrema_substeps_for_model("ecmwf_ifs_0p1_hres", i01_ext) if i01_ext else []
+            want_ext = _pending_leads("ecmwf_ifs_0p1_hres", sub_s, require_extrema=True)
+            if want_ext:
+                if _deadline_exceeded():
+                    return False
+                df_i01x = fetch_ifs_extrema_steps(
+                    stns, init_ts, want_ext, resolution="0p1", max_workers=workers, session=sess
+                )
+                if len(df_i01x) > 0:
+                    batch_parts.append(normalize_live_forecasts_v2_df(df_i01x))
+            model_logs["ecmwf_ifs_0p1"]["extrema_steps_queried"] = want_ext
+
+        # 8. Official AI Ensemble: ECMWF AIFS-ENS (51 members x 3 fields -> query canonical leads for fast CI budget)
+        if "ecmwf_aifs_ens" in model_group:
+            want_l = _pending_leads("ecmwf_aifs_ens_mean", lead_list)
+            if want_l:
+                if _deadline_exceeded():
+                    return False
+                df_ae = fetch_ecmwf_aifs_ens(
+                    stns, init_ts, want_l, fetch_orography=False, max_workers=workers, session=sess
+                )
+                if len(df_ae) > 0:
+                    batch_parts.append(normalize_live_forecasts_v2_df(df_ae))
+                    if (df_ae["missing_reason"] == "http_404_not_published").any():
+                        still_missing_404 = True
+            model_logs["ecmwf_aifs_ens"] = {"leads_queried": want_l}
+
+        # 9. Strictly Segregated Class-4 Open-Meteo DEM Ref (non-fatal on HTTP 429!)
+        if include_open_meteo_class4:
+            want_om = _pending_leads("open_meteo_dem_ecmwf_ifs025", lead_list)
+            if want_om:
+                if _deadline_exceeded():
+                    return False
+                try:
+                    df_om = fetch_open_meteo_dem_ref(stns, init_ts, want_om, session=ipv4_sess)
+                    if len(df_om) > 0:
+                        batch_parts.append(normalize_live_forecasts_v2_df(df_om))
+                    model_logs["open_meteo_dem_ref"] = {
+                        "rows": int(len(df_om)),
+                        "reasons": sorted(set(df_om["missing_reason"].astype(str))) if len(df_om) else [],
+                    }
+                except Exception as exc:
+                    model_logs["open_meteo_dem_ref"] = {"non_fatal_error": str(exc)}
+
+        return still_missing_404
+
+    try:
+        while not _deadline_exceeded():
+            attempt_num += 1
+            batch_parts: list[pd.DataFrame] = []
+            still_missing_404 = _collect_batch(batch_parts)
 
             if batch_parts:
                 batch_df = pd.concat(batch_parts, axis=0, ignore_index=True)
                 batch_df, w_audit = clamp_wind_non_negative(batch_df)
                 all_wind_audits.append(w_audit)
-                collected_parts.append(batch_df)
                 _, _ = upsert_live_forecasts_v2(batch_df, cfg.live_forecasts_path)
 
             # Bounded pre-cutoff polling loop (hard-stops >= 120s before T_cut)

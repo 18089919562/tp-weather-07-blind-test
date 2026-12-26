@@ -13,6 +13,7 @@ from path_clite_v2.schemas import (
     FORECAST_FIELD_GROUPS,
     LIVE_FORECASTS_V2_PK,
     LIVE_FORECASTS_V2_SCHEMA,
+    dataframe_to_strict_arrow_table,
     normalize_live_forecasts_v2_df,
     upsert_live_forecasts_v2,
     validate_parquet_contract,
@@ -72,16 +73,25 @@ def test_group_backfill_at_one_ns_late_redacted_and_restored(tmp_path: Path, gro
     assert apply_cutoff_gate(merged, INIT, "fast", RETRO).admitted_df[list(cols)].isna().all().all()
 
 
-def test_multi_donor_group_maxima_and_fail_closed_when_last_measure_masked(tmp_path: Path):
-    # The latest LM and the latest receipt come from different donors.
+def test_multiple_donors_cannot_mix_wind_components_or_provenance(tmp_path: Path):
     records = [
-        _wave(fc_u10_ms=1.0),
+        _wave(forecast_t2m_c=2.0),
         _wave(CUT, fc_v10_ms=2.0, upstream_last_modified_utc=LATE),
-        _wave(LATE, fc_wind_ms=3.0, upstream_last_modified_utc=EARLY),
+        _wave(LATE, fc_u10_ms=1.0, fc_wind_ms=3.0, upstream_last_modified_utc=EARLY,
+              model_grid_elevation_m=3600.0),
     ]
     merged, _ = upsert_live_forecasts_v2(pd.DataFrame(records), tmp_path / "forecasts.parquet")
-    assert merged.wind_first_seen_utc.iat[0] == merged.wind_upstream_lm_utc.iat[0] == LATE
-    assert merged.wind_effective_avail_utc.iat[0] == LATE
+    assert merged.wind_first_seen_utc.iat[0] == CUT
+    assert merged.wind_upstream_lm_utc.iat[0] == merged.wind_effective_avail_utc.iat[0] == LATE
+    assert merged.wind_availability_tier.iat[0] == "live_wallclock_verified"
+    assert merged.fc_v10_ms.iat[0] == 2.0
+    assert merged[["fc_u10_ms", "fc_wind_ms", "fc_wind_raw_ms"]].isna().all().all()
+    assert merged.model_grid_elevation_m.iat[0] == 3600.0
+
+
+def test_fail_closed_when_last_measure_masked(tmp_path: Path):
+    row = _wave(fc_u10_ms=1.0, wind_first_seen_utc=CUT, wind_upstream_lm_utc=LATE)
+    merged, _ = upsert_live_forecasts_v2(pd.DataFrame([row]), tmp_path / "forecasts.parquet")
     for mode in (STRICT, RETRO):
         gate = apply_cutoff_gate(merged, INIT, "fast", mode)
         assert gate.admitted_df.empty
@@ -92,8 +102,8 @@ def test_multi_donor_group_maxima_and_fail_closed_when_last_measure_masked(tmp_p
 @pytest.mark.parametrize("tier", ("live_late_catchup", "live_unavailable"))
 def test_group_downgrade_survives_normalization_and_parquet(tmp_path: Path, tier: str):
     dest = tmp_path / "forecasts.parquet"
-    upsert_live_forecasts_v2(pd.DataFrame([_wave(forecast_t2m_c=2.0, fc_u10_ms=1.0)]), dest)
-    donor = _wave(CUT, fc_v10_ms=2.0, wind_availability_tier=tier)
+    upsert_live_forecasts_v2(pd.DataFrame([_wave(forecast_t2m_c=2.0)]), dest)
+    donor = _wave(CUT, fc_u10_ms=1.0, fc_v10_ms=2.0, wind_availability_tier=tier)
     upsert_live_forecasts_v2(pd.DataFrame([donor]), dest)
     data = normalize_live_forecasts_v2_df(pd.read_parquet(dest))
     assert data.wind_availability_tier.iat[0] == tier
@@ -104,6 +114,58 @@ def test_group_downgrade_survives_normalization_and_parquet(tmp_path: Path, tier
     data["availability_tier"] = tier
     assert normalize_live_forecasts_v2_df(data).availability_tier.iat[0] == tier
     assert apply_cutoff_gate(data, INIT, "fast", STRICT).admitted_df.empty
+
+
+def test_late_pressure_cannot_displace_fast_aux_or_change_tp07_predictions(tmp_path: Path):
+    dest = tmp_path / "live.parquet"
+    first = _wave(forecast_t2m_c=2., fc_rh_pct=50., fc_cloud_pct=20., fc_sp_hpa=np.nan)
+    before, _ = upsert_live_forecasts_v2(pd.DataFrame([first]), dest)
+    donor = _wave(LATE, forecast_t2m_c=9., fc_sp_hpa=650.)
+    upsert_live_forecasts_v2(pd.DataFrame([donor]), dest)
+    after = pd.read_parquet(dest)
+    assert after.fc_sp_hpa.isna().all() and after.aux_first_seen_utc.iat[0] == EARLY
+    assert after.aux_effective_avail_utc.iat[0] == EARLY
+    engine = ShadowEngineV2(num_threads=2)
+
+    def predict(data):
+        shadow, _, _ = engine.generate_shadow_frame(
+            data, None, cycle_utc=INIT, cutoff_channel="fast", cutoff_mode=STRICT,
+            issued_utc=CUT + pd.Timedelta("1s"), target_leads=[24], extrema_leads=[],
+        )
+        tags = ["tp07_round1", "tp07_ext_t2m"]
+        temps = shadow.loc[shadow.target_var.eq("t2m_c")].set_index("model_tag").loc[tags]
+        assert temps.max_input_effective_avail_utc.eq(EARLY).all()
+        assert np.isfinite(temps.pred_value).all()
+        return temps.pred_value
+
+    assert (predict(after) - predict(before)).abs().tolist() == [0., 0.]
+
+
+def test_windowless_extrema_cannot_borrow_a_later_window(tmp_path: Path):
+    dest = tmp_path / "live.parquet"
+    rows = [_wave(lead=h, fc_tmax_c=5., fc_tmin_c=-2., fc_extrema_window_hours=6 if h < 24 else np.nan)
+            for h in (6, 12, 18, 24)]
+    upsert_live_forecasts_v2(pd.DataFrame(rows), dest)
+    donor = _wave(LATE, fc_tmax_c=10., fc_tmin_c=-8., fc_extrema_window_hours=6)
+    merged, _ = upsert_live_forecasts_v2(pd.DataFrame([donor]), dest)
+    end = merged.loc[merged.forecast_lead_hours.eq(24)].iloc[0]
+    assert pd.isna(end.fc_extrema_window_hours) and end.extrema_first_seen_utc == EARLY
+    assert end.fc_tmax_c == 5. and end.fc_tmin_c == -2.
+    assert aggregate_24h_forecast_extrema(merged, target_leads=[24]).empty
+
+
+@pytest.mark.parametrize("invalid", [6.01, 5.99, True, np.bool_(False)])
+def test_extrema_window_exact_integer_through_normalization_aggregation_and_arrow(invalid):
+    raw = pd.DataFrame([_wave(lead=h, fc_tmax_c=5., fc_tmin_c=-2., fc_extrema_window_hours=invalid)
+                        for h in (6, 12, 18, 24)])
+    data = normalize_live_forecasts_v2_df(raw)
+    assert data.fc_extrema_window_hours.isna().all()
+    for frame in (raw, data):
+        assert aggregate_24h_forecast_extrema(frame, target_leads=[24]).empty
+    with pytest.raises(ValueError, match="fc_extrema_window_hours"):
+        dataframe_to_strict_arrow_table(data.assign(fc_extrema_window_hours=invalid), LIVE_FORECASTS_V2_SCHEMA)
+    valid = data.assign(fc_extrema_window_hours=6.0)
+    assert aggregate_24h_forecast_extrema(valid, target_leads=[24]).extrema_method.tolist() == ["native_6h_agg_24h"]
 
 
 @pytest.mark.parametrize("model,stride", [("ecmwf_ifs_hres", 3), ("noaa_gfs", 6), ("dwd_mosmix_l", 12), ("noaa_gfs", 24)])

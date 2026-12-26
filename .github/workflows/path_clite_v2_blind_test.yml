@@ -73,7 +73,7 @@ concurrency:
     path-clite-v2-${{
       (github.event.schedule == '45 5,17 * * *' || github.event.schedule == '0 10,22 * * *' || startsWith(github.event.inputs.action, 'seal-'))
       && 'seal'
-      || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || 'harvest')
+      || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'verify' && 'verify' || 'harvest')
     }}
   cancel-in-progress: false
 

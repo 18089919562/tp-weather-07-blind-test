@@ -717,6 +717,22 @@ SHADOW_FORECASTS_V2_SCHEMA: Final[pa.Schema] = pa.schema(
 # ---------------------------------------------------------------------------
 
 
+def exact_extrema_window_hours(value: Any, *, strict: bool = False) -> int | None:
+    """Keep only exact integer windows, before any numeric coercion can turn a bool into 1."""
+    if pd.isna(value):
+        return None
+    if not isinstance(value, (bool, np.bool_)):
+        try:
+            hours = float(value)
+        except (ValueError, TypeError, OverflowError):
+            hours = math.nan
+        if math.isfinite(hours) and hours.is_integer():
+            return int(hours)
+    if strict:
+        raise ValueError(f"fc_extrema_window_hours must be an exact integer, got {value!r}")
+    return None
+
+
 def _series_to_arrow_strict(series: pd.Series, field: pa.Field) -> pa.Array:
     ftype = field.type
     if pa.types.is_string(ftype):
@@ -738,6 +754,8 @@ def _series_to_arrow_strict(series: pd.Series, field: pa.Field) -> pa.Array:
             else:
                 vals_b.append(bool(v))
         arr = pa.array(vals_b, type=pa.bool_())
+    elif pa.types.is_integer(ftype) and field.name == "fc_extrema_window_hours":
+        arr = pa.array([exact_extrema_window_hours(v, strict=True) for v in series], type=ftype)
     elif pa.types.is_integer(ftype):
         num = pd.to_numeric(series, errors="coerce")
         vals_i: list[int | None] = []
@@ -1064,6 +1082,10 @@ def normalize_live_forecasts_v2_df(df: pd.DataFrame) -> pd.DataFrame:
     ):
         out[ts_col] = to_utc_ns(out[ts_col])
 
+    out["fc_extrema_window_hours"] = pd.array(
+        [exact_extrema_window_hours(v) for v in out["fc_extrema_window_hours"]], dtype="Int16"
+    )
+
     # Ensure non-spread wind values are clamped >= 0.0 (mapping non-finite to NaN & -0.0 -> +0.0) while preserving fc_wind_raw_ms
     is_spread = out["is_spread"].fillna(False).astype(bool).to_numpy()
     raw_w = pd.to_numeric(out["fc_wind_raw_ms"], errors="coerce").to_numpy(dtype=np.float64)
@@ -1092,7 +1114,7 @@ def upsert_live_forecasts_v2(
     1. NEVER overwrites an existing `missing_reason == "ok"` row with a non-`"ok"` row.
     2. Preserves the earliest non-null `wall_clock_first_seen_utc` across waves for every PK.
     3. For existing `"ok"` rows receiving another `"ok"` row, preserves original `"ok"` values and
-       earliest `wall_clock_first_seen_utc` (while allowing missing 24h extrema columns to be filled).
+       earliest `wall_clock_first_seen_utc`. Only entirely empty field groups may be filled.
     4. ALWAYS recomputes `effective_avail_utc` and `availability_tier` from preserved timestamps!
     """
     safe_dest = assert_safe_v2_output_path(dest_path)
@@ -1144,9 +1166,7 @@ def upsert_live_forecasts_v2(
     # Recompute winning row's canonical tier BEFORE evaluating partial-row backfill eligibility
     dedup = recompute_effective_avail_and_tier(dedup)
 
-    # Harmonized partial-row NaN backfill + anti-timestamp-inheritance guard:
-    # - Covers ALL nullable meteorological/aux/extrema forecast columns (never overwriting non-NaN).
-    # - When the winning "ok" row is `live_wallclock_verified`, ONLY allows NaN backfill from a donor
+    # When the winning "ok" row is `live_wallclock_verified`, only backfill from a donor
     #   "ok" row that is ALSO `live_wallclock_verified` AND has `donor_first_seen <= winner_first_seen + 3600s`
     #   (blocking late post-cutoff extrema from inheriting an earlier on-time timestamp, while allowing
     #   same-wave extrema-first <-> wind-second merges cleanly).
@@ -1169,39 +1189,25 @@ def upsert_live_forecasts_v2(
 
         if len(eligible_ok) > 0:
             pk_idx = pd.MultiIndex.from_frame(dedup[pk])
-            groups = {col: group for group, values in FORECAST_FIELD_GROUPS.items() for col in values}
-            for col in (*groups, "model_grid_elevation_m"):
-                missing = dedup[col].isna() & dedup["_is_ok"].eq(1)
-                if not missing.any() or not eligible_ok[col].notna().any():
+            # Each group has one set of timestamps, so every value (including
+            # nulls) must come from the same wave. Elevation is independent.
+            for group, cols in [*FORECAST_FIELD_GROUPS.items(), (None, ("model_grid_elevation_m",))]:
+                group_empty = dedup[list(cols)].isna().all(axis=1) & dedup["_is_ok"].eq(1)
+                if not group_empty.any():
                     continue
-                # Select whole donor records so values and provenance always come from
-                # the same wave, even when multiple waves fill different components.
-                first = eligible_ok.loc[eligible_ok[col].notna()].drop_duplicates(pk).set_index(pk)
-                target = missing.to_numpy() & pk_idx.isin(first.index)
+                populated = eligible_ok[list(cols)].notna().any(axis=1)
+                first = eligible_ok.loc[populated].drop_duplicates(pk, keep="first").set_index(pk)
+                target = group_empty.to_numpy() & pk_idx.isin(first.index)
                 if not target.any():
                     continue
                 donor = first.reindex(pk_idx[target])
                 donor.index = dedup.index[target]
-                dedup.loc[target, col] = donor[col]
-                if col not in groups:
-                    continue
-                group = groups[col]
-                tier_key = f"{group}_availability_tier"
-                previous = dedup.loc[target, tier_key]
-                populated = previous.notna()
-                for suffix in ("upstream_lm_utc", "first_seen_utc"):
-                    key = f"{group}_{suffix}"
-                    current, incoming = dedup.loc[target, key], donor[key]
-                    # If a constituent's upstream time is unknown it cannot be
-                    # certified by another component with a known timestamp.
-                    merged = current.where(current >= incoming, incoming).where(current.notna() & incoming.notna())
-                    dedup.loc[target, key] = merged.where(populated, incoming)
-                incoming_tier = donor[tier_key]
-                merged_tier = incoming_tier.mask(
-                    previous.eq("live_late_catchup") & incoming_tier.eq("live_wallclock_verified"),
-                    "live_late_catchup",
-                ).mask(previous.eq("live_unavailable"), "live_unavailable")
-                dedup.loc[target, tier_key] = merged_tier
+                copy_cols = list(cols)
+                if group is not None:
+                    copy_cols.extend(f"{group}_{suffix}" for suffix in (
+                        "upstream_lm_utc", "first_seen_utc", "effective_avail_utc", "availability_tier",
+                    ))
+                dedup.loc[target, copy_cols] = donor[copy_cols]
 
     dedup = dedup.drop(columns=["_origin", "_is_ok", "_fs_ns", "_rank_origin"])
     dedup = normalize_live_forecasts_v2_df(dedup)

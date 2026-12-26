@@ -970,11 +970,24 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
         assert mandated in cron_set, f"Missing mandated sealing cron {mandated!r}"
         assert re.search(rf'"{re.escape(mandated)}"\)\s+ACTION="{action}"', raw)
     concurrency = " ".join(raw.split("concurrency:", 1)[1].split("env:", 1)[0].split())
-    for cron in seals:
-        assert f"github.event.schedule == '{cron}'" in concurrency
-    assert "startsWith(github.event.inputs.action, 'seal-')) && 'seal'" in concurrency
-    assert "github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || 'harvest'" in concurrency
-    assert "cancel-in-progress: false" in concurrency
+    assert concurrency == (
+        "group: >- path-clite-v2-${{ "
+        "(github.event.schedule == '45 5,17 * * *' || github.event.schedule == '0 10,22 * * *' || "
+        "startsWith(github.event.inputs.action, 'seal-')) && 'seal' || "
+        "(github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'verify' && "
+        "'verify' || 'harvest') }} cancel-in-progress: false"
+    )
+    # Only the two seal schedules select a non-default role. All dispatch
+    # options other than seals and verify share the scheduled writers' lock.
+    assert len(cron_set - seals.keys()) == 13
+    options = raw.split("workflow_dispatch:", 1)[1].split("cycle_utc:", 1)[0]
+    actions = set(re.findall(r"^\s*- ([a-z0-9-]+)$", options, re.MULTILINE))
+    assert {a for a in actions if a.startswith("seal-")} == set(seals.values())
+    assert "verify" in actions
+    assert actions - {*seals.values(), "verify"} == {
+        "harvest-mosmix", "harvest-wave1", "harvest-pre-fast", "harvest-wave1b", "harvest-wave2",
+        "harvest-wave3a", "harvest-wave3b", "harvest-wave4", "collect-obs",
+    }
     assert re.search(r'"35 22 \* \* \*"\|"35 10 \* \* \*"\)\s+ACTION="harvest-mosmix"', raw)
     # Verify MOSMIX 35 minutes after each full seal and pre-cutoff waves.
     for aligned in (
@@ -2363,3 +2376,72 @@ def test_round2_calendar_rejects_out_of_window_or_unverified_days(tmp_path, star
     assert scores.empty == (verified_days == 0)
     assert audit["scientific_verification_complete"] == audit["eight_week_window_complete"] == (verified_days == 56)
 
+
+
+@pytest.mark.parametrize("lead,expected_days", [(18, 0), (24, 1)])
+def test_calendar_only_counts_retained_prospective_score_intersections(tmp_path, lead, expected_days):
+    from path_clite_v2.ledger import LedgerVerificationResult
+
+    paths = resolve_paths(artifacts_dir=tmp_path)
+    cycles = pd.date_range("2026-12-25", periods=56, tz="UTC")
+    entries, obs = [], []
+
+    def snapshot(cycle, mode, hours, baseline=False):
+        args = dict(init_utc=cycle, cutoff_mode=mode, lead_h=hours,
+                    issued_utc=cycle + pd.Timedelta("5h50m"), max_input_avail=cycle + pd.Timedelta("5h40m"))
+        rows = [_make_shadow_row(**args)]
+        if baseline:
+            rows.append(_make_shadow_row(**args, model_tag="raw_noaa_gfs", is_official=True,
+                                         provenance_class="official_raw_nwp"))
+        name = f"synthetic-{len(entries)}.parquet"
+        pd.DataFrame(rows).to_parquet(tmp_path / name, index=False)
+        entries.append(dict(cycle_utc=cycle, cutoff_mode=mode, snapshot_rows=len(rows), snapshot_relpath=name))
+        obs.append({
+            "station_id": rows[0]["station_id"], "valid_time_utc": rows[0]["forecast_valid_time_utc"],
+            "obs_t2m_c": 2., "obs_wind_ms": np.nan, "obs_tmax_24h_c": np.nan, "obs_tmin_24h_c": np.nan,
+            "obs_first_seen_utc": rows[0]["forecast_valid_time_utc"],
+        })
+
+    for i, cycle in enumerate(cycles):
+        snapshot(cycle, "prospective_strict", lead, baseline=(lead == 24 and i == 17))
+    if lead == 18:
+        snapshot(cycles[0], "retroactive_catchup_audit", 24)
+    pd.DataFrame(obs).to_parquet(paths.live_obs_path, index=False)
+    verified = LedgerVerificationResult(True, "synthetic", len(entries), None, entries=entries)
+    with patch("path_clite_v2.live_verification.verify_ledger_chain", return_value=verified):
+        scores, summary = verify_live_blind_test(
+            paths=paths, obs_cutoff_utc="2027-02-20T00:00:00Z", bootstrap_draws=10,
+        )
+    audit = summary["calendar_coverage_audit"]
+    assert audit["calendar_window_elapsed"] and audit["deployment_coverage_complete"]
+    assert audit["n_prospective_nonempty_days"] == 56
+    assert not scores.empty and scores.n_cycles.eq(1).all()
+    if lead == 18:
+        assert set(scores.cutoff_mode) == {"retroactive_catchup_audit"}
+    else:
+        assert set(scores.cutoff_mode) == {"prospective_strict"}
+        assert set(scores.model_tag) == {"tp07_round1", "raw_noaa_gfs"}
+        assert set(scores.baseline_tag) == {"raw_noaa_gfs"}
+    assert audit["n_prospective_verified_days"] == expected_days
+    assert audit["prospective_verified_dates"] == ([cycles[17].strftime("%Y-%m-%d")] if expected_days else [])
+    assert audit["scientific_verification_complete"] is False
+    assert audit["eight_week_window_complete"] is False
+
+
+def test_class4_scored_slots_exclude_discarded_official_baseline_cycles():
+    from path_clite_v2 import live_verification as lv
+
+    cycles = pd.date_range("2026-12-25", periods=2, tz="UTC")
+    rows = [_make_shadow_row(init_utc=t, model_tag="raw_noaa_gfs", is_official=True,
+                             provenance_class="official_raw_nwp") for t in cycles]
+    rows.append(_make_shadow_row(init_utc=cycles[1], model_tag="ref_class4_fixture",
+                                 provenance_class="class4_third_party_dem_ref"))
+    pack = lv._StratumArrayPack(pd.DataFrame(rows).assign(obs_t2m_c=2.), "obs_t2m_c")
+    scored = set()
+    results = lv._score_stratum_arrays(
+        pack, np.arange(3), obs_col="obs_t2m_c", cutoff_mode="prospective_strict", cutoff_channel="fast",
+        target_var="t2m_c", init_hour_label="00Z", cohort_name="all_verified", lead_bucket="all_leads",
+        benchmark_section=lv.BENCHMARK_SECTION_CLASS4, baseline_tag="raw_noaa_gfs", scored_slot_init_ns_out=scored,
+    )
+    assert [r["model_tag"] for r in results] == ["ref_class4_fixture"]
+    assert scored == {cycles[1].value}
