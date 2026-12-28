@@ -20,13 +20,13 @@ import importlib
 import json
 import time
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
 
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from tp07.common.checksums import parse_sha256sums, sha256_bytes, sha256_file
+from tp07.common.checksums import sha256_bytes, sha256_file
 from tp07.common.constants import (
     DZ_CLIP_M,
     FIXED_LAPSE_GAMMA,
@@ -43,9 +43,12 @@ from tp07.eval.anti_leakage import (
     AntiLeakageError,
     check_al01_holdout_and_aws_isolation,
 )
+from tp07.models.adaptive_lapse import DEFAULT_MODEL_FILENAME, AdaptiveLapsePrior
 from tp07.models.cold_head import (
     DEFAULT_SEEDS,
     ColdStartHead,
+    _artifact_path,
+    _directory_store,
     compute_cell_weights,
     make_station_group_folds,
 )
@@ -60,6 +63,9 @@ from tp07.models.features import (
     normalize_blocks,
 )
 from tp07.models.hist_head import HistoryResidualHead, compute_history_gate
+
+if TYPE_CHECKING:
+    from path_clite_v2.artifact_store import FrozenArtifactStore
 
 
 # ---------------------------------------------------------------------------
@@ -302,15 +308,44 @@ def _save_prior_artifact(prior: Any, prior_dir: Path, prior_mode: str) -> tuple[
     )
 
 
-def _load_prior_artifact(prior_dir: Path, prior_meta: Mapping[str, Any]) -> Any:
-    """Reload prior artifact saved by `_save_prior_artifact`."""
+def _load_prior_artifact(
+    store: FrozenArtifactStore, prefix: str, prior_meta: Mapping[str, Any]
+) -> StaticLapsePrior | AdaptiveLapsePrior:
+    """Restore a TP07 prior without importing classes named by the manifest."""
     art_rel = str(prior_meta.get("artifact_relpath", "."))
-    target = prior_dir if art_rel == "." else (prior_dir / art_rel)
-    if prior_meta.get("prior_mode") == "static" or prior_meta.get("class_name") == "StaticLapsePrior":
-        return StaticLapsePrior.load(target)
-    mod = importlib.import_module(str(prior_meta["class_module"]))
-    cls = getattr(mod, str(prior_meta["class_name"]))
-    return cls.load(target)
+    static = prior_meta.get("prior_mode") == "static" or prior_meta.get("class_name") == "StaticLapsePrior"
+    if art_rel == ".":
+        art_rel = "static_prior.json" if static else DEFAULT_MODEL_FILENAME
+    path = _artifact_path(prefix, art_rel)
+    payload = store.read_verified_json(path)
+    if static:
+        return StaticLapsePrior(gamma=float(payload["gamma"]), dz_clip=float(payload.get("dz_clip", DZ_CLIP_M)))
+    prior = AdaptiveLapsePrior.from_dict(payload)
+    prior.artifact_sha256_ = store.read_verified_sha256(path)
+    return prior
+
+
+def _load_model_manifest(
+    store: FrozenArtifactStore, prefix: str, *, verify_sha256: bool
+) -> dict[str, Any]:
+    """Verify the saved model and optional SHA256SUMS in logical filename space."""
+    manifest = store.read_verified_json(_artifact_path(prefix, "manifest.json"))
+    if verify_sha256:
+        if store.exists(_artifact_path(prefix, "SHA256SUMS")):
+            # Round 1's frozen_manifest.json was added after the model was saved.
+            store.verify_sha256sums_dir(prefix, strict_no_extra_files=False)
+        if store.compute_manifest_file_sha256(prefix) != manifest["bundle_sha256"]:
+            raise ValueError(f"Bundle SHA-256 digest verification failed for {prefix!r}")
+    return manifest
+
+
+def _check_head_manifest(
+    manifest: Mapping[str, Any], head: str, seeds: tuple[int, ...], feature_names: list[str]
+) -> None:
+    if list(seeds) != manifest["config"]["seeds"]:
+        raise ValueError(f"{head} seed order differs from manifest")
+    if feature_names != manifest[f"{head}_features"]:
+        raise ValueError(f"{head} feature order differs from manifest")
 
 
 # ---------------------------------------------------------------------------
@@ -933,34 +968,18 @@ class TP07DualHeadModel:
         num_threads: int | None = None,
     ) -> TP07DualHeadModel:
         """Load and SHA-256-verify a saved `TP07DualHeadModel` bundle."""
-        out = Path(outdir)
-        manifest_path = out / "manifest.json"
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"Missing TP07DualHeadModel manifest at {manifest_path}")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return cls.load_from_store(_directory_store(outdir), verify_sha256=verify_sha256, num_threads=num_threads)
 
-        if verify_sha256:
-            sums_path = out / "SHA256SUMS"
-            if sums_path.is_file():
-                for expected_sha, rel in parse_sha256sums(sums_path):
-                    fpath = out / rel
-                    if not fpath.is_file():
-                        raise FileNotFoundError(f"Missing artifact listed in SHA256SUMS: {fpath}")
-                    actual = sha256_file(fpath)
-                    if actual != expected_sha:
-                        raise ValueError(
-                            f"SHA-256 mismatch for {rel}: actual={actual} != expected={expected_sha}"
-                        )
-            for rel, expected_sha in sorted(manifest["file_sha256"].items()):
-                fpath = out / rel
-                if not fpath.is_file():
-                    raise FileNotFoundError(f"Missing artifact listed in manifest.json: {fpath}")
-                actual = sha256_file(fpath)
-                if actual != expected_sha:
-                    raise ValueError(
-                        f"Manifest SHA-256 mismatch for {rel}: actual={actual} != expected={expected_sha}"
-                    )
-
+    @classmethod
+    def load_from_store(
+        cls,
+        store: FrozenArtifactStore,
+        prefix: str = "",
+        *,
+        verify_sha256: bool = True,
+        num_threads: int | None = 2,
+    ) -> TP07DualHeadModel:
+        manifest = _load_model_manifest(store, prefix, verify_sha256=verify_sha256)
         cfg = manifest["config"]
         eff_threads = num_threads if num_threads is not None else cfg.get("num_threads", 2)
         obj = cls(
@@ -994,13 +1013,15 @@ class TP07DualHeadModel:
             enforce_train_cutoff=cfg.get("enforce_train_cutoff", True),
             require_min_seeds=cfg.get("require_min_seeds", 5),
         )
-        obj.prior_model_ = _load_prior_artifact(out / "prior", manifest["prior_meta"])
-        obj.cold_head_ = ColdStartHead.load(
-            out / "cold_head", verify_sha256=verify_sha256, num_threads=eff_threads
+        obj.prior_model_ = _load_prior_artifact(store, _artifact_path(prefix, "prior"), manifest["prior_meta"])
+        obj.cold_head_ = ColdStartHead.load_from_store(
+            store, _artifact_path(prefix, "cold_head"), verify_sha256=verify_sha256, num_threads=eff_threads
         )
-        obj.hist_head_ = HistoryResidualHead.load(
-            out / "hist_head", verify_sha256=verify_sha256, num_threads=eff_threads
+        obj.hist_head_ = HistoryResidualHead.load_from_store(
+            store, _artifact_path(prefix, "hist_head"), verify_sha256=verify_sha256, num_threads=eff_threads
         )
+        _check_head_manifest(manifest, "cold", obj.cold_head_.seeds, obj.cold_features)
+        _check_head_manifest(manifest, "hist", obj.hist_head_.seeds, obj.hist_features)
         assert_no_forbidden_features(obj.cold_features, head="cold")
         assert_no_forbidden_features(obj.hist_features, head="hist")
         obj.fit_summary_ = manifest.get("fit_summary", {})

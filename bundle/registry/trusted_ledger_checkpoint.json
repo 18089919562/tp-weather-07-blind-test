@@ -1,0 +1,19 @@
+{
+  "schema_version": "path_clite_v22_trusted_ledger_checkpoint_v1",
+  "floor_anchors": [
+    {
+      "seq": 19,
+      "entry_sha256": "dba76ef27a8799a1e65a7f09a8321579e96f8da5a8e451dd33f6867deb1393fd"
+    },
+    {
+      "seq": 20,
+      "entry_sha256": "7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191"
+    }
+  ],
+  "ledger_commit": "dc291544721848880bcfa8673f53a27b42239e79",
+  "n_entries": 21,
+  "v2_start_seq": 21,
+  "head_sha256": "7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191",
+  "registry_sha256": "05e90b7abd97b017641023db4447861bc7b70de3adce83ec59b5085bca6d484c",
+  "issued_utc": "2026-12-26T17:57:51Z"
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": "tp08_extrema_v1",
+  "variable": "tmax",
+  "rubric": "official",
+  "files_sha256": {
+    "prior.json": "e8c8e74968a4a7e135569c58ca9e0f57fd87a2bd8a886a83909a8252dc2380f3",
+    "delta_6h_prior.json": "cf5098c1568bb56639f4ccc40b18801c03d951d32473342ad2606565e3c98292",
+    "meta.json": "3f91e0955296c3127760f4b57c4a7f66bbea980b45431717d9bbb50617a933a3",
+    "quantile_calibrator.json": "3b484950767ce75888f485abc423767eb2f4e7b19cff1842cba1c7e58c1d7d40",
+    "cold_seed_7001.txt": "3321667c0100f0859d9ff60e1488d4a902deb57af51750803e103ddcae2688a1",
+    "cold_seed_7002.txt": "2e1618989acbfb1a69e5140abaf4092d3c1b13490c6bab591f6c89f2ee0fd16f",
+    "cold_seed_7003.txt": "9c6ac2604fef55d411b01c05396295c3042928a4e2a0cc2a917b093eb43e8798",
+    "cold_seed_7004.txt": "df1b0530b700cf7bc574caf3f1d59fdc18fa5390de755a6fcca5f918606eba22",
+    "cold_seed_7005.txt": "ebb49a41f8f789c92e8f201352943383b43bb876db952a489e79a18730698eeb",
+    "hist_seed_7001.txt": "ef7feee039a4dc4ea4fb65351e68afc5db865e0b4760fc945271d25340a5b855",
+    "hist_seed_7002.txt": "605508d4037afbcfd31f966c1cbeced117823709048c2fa74c78b071bdf6c88c",
+    "hist_seed_7003.txt": "2f44914ae3a5e5064c06ee1aac9dcfe49f21dae5ee286126a24123274c589013",
+    "hist_seed_7004.txt": "7efab4586032afc9e2e44eebe601d9b020c5e7581929c2acbae64b3d26b3e9b4",
+    "hist_seed_7005.txt": "ef1ac944d0200826f52584c9e532a34c793aabb7168114de30b4386101148155"
+  }
+}

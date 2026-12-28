@@ -1,0 +1,17 @@
+{
+  "config": {
+    "enabled": false,
+    "lambda_align": 1.0,
+    "support_k": 500.0,
+    "ridge_alpha": 200.0,
+    "clip_c": 4.0,
+    "align_models": [
+      "GFS",
+      "G_ENS",
+      "GRAPHCAST",
+      "FCN"
+    ],
+    "anchor_model": "IFS"
+  },
+  "models": {}
+}

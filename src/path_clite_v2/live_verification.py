@@ -14,7 +14,7 @@ Core invariants:
 6. Delegates all metrics & bootstrap CIs to `tp07_eval.common.scoring_utils` (`assert_common_intersection`,
    `cell_weighted_metrics`, `paired_bootstrap_ci` with `bootstrap_ci_defined=False`, `ci_lo/ci_hi=None`
    when `n_iso_weeks < 2`).
-7. Emits `verification/live_verification_scores.csv` and `verification/live_verification_summary.json`
+7. Emits primary scores, separate TP-0.8 paired scores and `verification/live_verification_summary.json`
    including an honest `calendar_coverage_audit` (`target_8_week_end_utc = "2027-02-19T00:00:00Z"`).
 """
 
@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import math
 from pathlib import Path
-from typing import Any, Final, Sequence
+from typing import Any, Final, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -42,7 +42,7 @@ from tp07_eval.common.scoring_utils import (
     paired_bootstrap_ci,
 )
 
-from path_clite_v2.ledger import LedgerVerificationResult, verify_ledger_chain
+from path_clite_v2.ledger import LEDGER_V1, LedgerVerificationResult, verify_ledger_chain
 from path_clite_v2.schemas import (
     LIVE_OBS_FORBIDDEN_LEAD_COLS,
     LIVE_OBS_V2_PK,
@@ -61,6 +61,10 @@ from path_clite_v2.schemas import (
 
 BENCHMARK_SECTION_OFFICIAL: Final[str] = "official_and_tp07"
 BENCHMARK_SECTION_CLASS4: Final[str] = "class4_third_party_dem_ref_segregated"
+BENCHMARK_SECTION_DISPLAY_NAMES: Final[dict[str, str]] = {
+    BENCHMARK_SECTION_OFFICIAL: "Official + TP-0.7/0.8/0.8.5",
+    BENCHMARK_SECTION_CLASS4: "Class-4 Third-Party DEM Ref (Segregated)",
+}
 
 TARGET_TO_OBS_COL: Final[dict[str, str]] = {
     "t2m_c": "obs_t2m_c",
@@ -70,22 +74,36 @@ TARGET_TO_OBS_COL: Final[dict[str, str]] = {
 }
 
 LEAD_BUCKETS_V2: Final[dict[str, tuple[int, ...]]] = {
-    "all_leads": (6, 12, 24, 48, 72, 120, 168),
-    "short_6_24h": (6, 12, 24),
+    "all_leads": (6, 12, 18, 24, 36, 48, 60, 72, 84, 120, 168),
+    "canonical_v21_all_leads": (6, 12, 24, 48, 72, 120, 168),
+    "short_6_24h": (6, 12, 18, 24),
+    "app_6_18h": (6, 18),
     "medium_48_72h": (48, 72),
+    "medium_36_84h": (36, 48, 60, 72, 84),
+    "extrema_00z_24_72h": (24, 48, 72),
+    "extrema_12z_36_84h": (36, 60, 84),
     "extended_120_168h": (120, 168),
 }
+
+PAIRED_GENERATION_COMPARISONS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("tp08_t2m_core_00z_24_72", "tp07_round1", "t2m_c"),
+    ("tp08_t2m_ext_12_168", "tp07_ext_t2m", "t2m_c"),
+    ("tp08_t2m_app_6_18_g1", "tp07_ext_t2m", "t2m_c"),
+    ("tp08_tmax_official", "raw_noaa_gfs", "tmax_24h_c"),
+    ("tp08_tmax_official", "raw_ecmwf_ifs_hres", "tmax_24h_c"),
+    ("tp08_tmin_official", "raw_noaa_gfs", "tmin_24h_c"),
+    ("tp08_tmin_official", "raw_ecmwf_ifs_hres", "tmin_24h_c"),
+    ("tp08_wind10m", "eqw_big3_wind", "wind10m_ms"),
+    ("tp08_wind10m", "raw_ecmwf_aifs_single", "wind10m_ms"),
+)
 
 TARGET_8_WEEK_START_UTC: Final[str] = "2026-12-25T00:00:00Z"
 TARGET_8_WEEK_END_UTC: Final[str] = "2027-02-19T00:00:00Z"
 
 
-def _is_class4_tag(model_tag: str, is_official_flag: bool, provenance_class: str) -> bool:
-    if str(model_tag).startswith("ref_class4_"):
-        return True
-    if "class4" in str(provenance_class).lower():
-        return True
-    return False
+def _is_class4_tag(model_tag: str, provenance_class: str | None) -> bool:
+    tag = str(model_tag)
+    return tag.startswith("ref_class4_") or "class4" in str(provenance_class or "").lower()
 
 
 def _validate_and_filter_obs(
@@ -104,7 +122,9 @@ def _validate_and_filter_obs(
         raise ValueError(f"live_obs_v2 has {dup_n} duplicate (station_id, valid_time_utc) PK rows")
     cutoff = to_utc_ns(obs_cutoff_ts)
     eligible = out["valid_time_utc"].notna() & (out["valid_time_utc"] <= cutoff)
-    if enforce_first_seen_asof and "obs_first_seen_utc" in out:
+    if enforce_first_seen_asof:
+        if "obs_first_seen_utc" not in out:
+            return out.iloc[:0].copy()
         seen = to_utc_ns(out["obs_first_seen_utc"])
         out["obs_first_seen_utc"] = seen
         eligible &= seen.notna() & (seen <= cutoff)
@@ -124,7 +144,7 @@ def _validate_and_filter_obs(
     return out
 
 
-def _select_baseline_tag(available_tags: Sequence[str], target_var: str) -> str:
+def _select_baseline_tag(available_tags: Sequence[str], target_var: str | None = None) -> str:
     preferred = [
         "raw_ecmwf_aifs_single",
         "fair_cal_aifs",
@@ -137,7 +157,19 @@ def _select_baseline_tag(available_tags: Sequence[str], target_var: str) -> str:
     for p in preferred:
         if p in avail_set:
             return p
-    return sorted(avail_set)[0]
+
+    def priority(tag: str) -> tuple[int, str]:
+        if tag.startswith(("tp08_", "tp085_")):
+            return (3, tag)
+        if tag.startswith("tp07"):
+            return (2, tag)
+        if tag.startswith(("raw_", "ecmwf_", "naefs_", "fair_cal_")) or tag in {
+            "adapt_lapse", "fixed_cal", "eqw_big3_wind",
+        }:
+            return (0, tag)
+        return (1, tag)
+
+    return min(avail_set, key=priority)
 
 
 class _StratumArrayPack:
@@ -282,10 +314,10 @@ class _StratumArrayPack:
         self.dn_code = dn_c.astype(np.int64)
         self.uniq_dn = [str(x) for x in dn_u.tolist()]
 
-        if "benchmark_section" in sub.columns:
-            self.is_class4 = (sub["benchmark_section"].astype(str).to_numpy() == BENCHMARK_SECTION_CLASS4)
-        else:
-            self.is_class4 = np.zeros(self.n_rows, dtype=bool)
+        self.is_class4 = np.fromiter(
+            (_is_class4_tag(tag, prov) for tag, prov in zip(sub["model_tag"], sub["provenance_class"])),
+            dtype=bool, count=self.n_rows,
+        )
 
         self.cohort_masks = {}
         if cohort_sets is not None:
@@ -398,7 +430,7 @@ def _score_stratum_arrays(
     for tag, t_rows in tag_slices.items():
         # The official baseline supplies the intersection for Class-4 but
         # must not emit a second score or contribute its unmatched cycles.
-        if benchmark_section == BENCHMARK_SECTION_CLASS4 and not tag.startswith("ref_class4_"):
+        if benchmark_section == BENCHMARK_SECTION_CLASS4 and not pack.is_class4[t_rows[0]]:
             continue
         if tag == baseline_tag:
             m_slots = b_slots
@@ -603,6 +635,13 @@ def verify_live_blind_test(
     obs_cutoff_utc: pd.Timestamp | str | None = None,
     bootstrap_draws: int = BOOTSTRAP_DRAWS,
     bootstrap_seed: int = BOOTSTRAP_SEED,
+    verify_registry: bool = False,
+    expected_registered_bundles: Mapping[str, str] | None = None,
+    expected_registry_sha256: str | None = None,
+    trusted_checkpoint: Mapping[str, Any] | Path | str | None = None,
+    require_git_ancestry: bool = False,
+    trusted_anchor: tuple[int, str] | None = None,
+    v2_start_seq: int | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Run complete cryptographic ledger audit + rolling observation verification across all sealed snapshots."""
     cfg = paths or resolve_paths()
@@ -611,15 +650,41 @@ def verify_live_blind_test(
     odir = assert_safe_v2_output_path(output_dir if output_dir is not None else cfg.verification_dir)
     base_dir = lp.parent.resolve()
 
+    reg_map = expected_registered_bundles
+    reg_sha = expected_registry_sha256
+    if verify_registry and reg_map is None:
+        if (
+            cfg.bundle_dir is None
+            or cfg.registry_dir is None
+            or not (cfg.registry_dir / "model_registry.json").is_file()
+            or not (cfg.bundle_dir / "registry" / "artifact_lock.json").is_file()
+        ):
+            raise ValueError("verify_registry=True requires a locked bundle model_registry.json and artifact_lock.json")
+        from path_clite_v2.artifact_store import FrozenArtifactStore
+        from path_clite_v2.registry import ShadowModelRegistry
+
+        store = FrozenArtifactStore.from_bundle_dir(cfg.bundle_dir)
+        reg = ShadowModelRegistry.load(cfg.registry_dir / "model_registry.json", artifact_store=store)
+        reg_map = reg.verify_all()
+        reg_sha = reg.registry_sha256()
+
     # 1. HARD SECURITY GATE: Verify 100% of ledger_chain.jsonl + every referenced snapshot Parquet FIRST!
     ledger_ver: LedgerVerificationResult = verify_ledger_chain(
         lp,
         base_dir=base_dir,
         verify_parquet_contents=True,
+        expected_registered_bundles=reg_map,
+        expected_registry_sha256=reg_sha,
+        trusted_checkpoint=trusted_checkpoint,
+        require_git_ancestry=require_git_ancestry,
+        trusted_anchor=trusted_anchor,
+        v2_start_seq=v2_start_seq,
         raise_on_error=True,
     )
 
     obs_cut_ts = to_utc_ns(obs_cutoff_utc) if obs_cutoff_utc is not None else utc_now()
+    if pd.isna(obs_cut_ts):
+        raise ValueError(f"Invalid obs_cutoff_utc={obs_cutoff_utc!r}")
     win_start_ts = to_utc_ns(TARGET_8_WEEK_START_UTC)
     win_end_ts = to_utc_ns(TARGET_8_WEEK_END_UTC)
     obs_raw = pd.read_parquet(op) if op.is_file() else pd.DataFrame()
@@ -637,6 +702,7 @@ def verify_live_blind_test(
     snap_frames: list[pd.DataFrame] = []
     prospective_cycles: list[pd.Timestamp] = []
     prospective_nonempty_cycles: list[pd.Timestamp] = []
+    prospective_nonempty_in_window: list[pd.Timestamp] = []
     retroactive_cycles: list[pd.Timestamp] = []
     for ent in ledger_ver.entries:
         c_ts = to_utc_ns(ent["cycle_utc"])
@@ -644,17 +710,25 @@ def verify_live_blind_test(
             prospective_cycles.append(c_ts)
             if int(ent["snapshot_rows"]) > 0:
                 prospective_nonempty_cycles.append(c_ts)
+                if win_start_ts <= c_ts <= obs_cut_ts and to_utc_ns(ent.get("issued_utc", c_ts)) <= obs_cut_ts:
+                    prospective_nonempty_in_window.append(c_ts)
         else:
             retroactive_cycles.append(c_ts)
         if int(ent["snapshot_rows"]) == 0:
             continue
         sp = base_dir / ent["snapshot_relpath"]
         sdf = pd.read_parquet(sp)
+        if ent.get("schema_version", LEDGER_V1) == LEDGER_V1:
+            # Keep historical Round 1 scores on their original v2.1 lead grid.
+            legacy_round1 = sdf["model_tag"].eq("tp07_round1")
+            canonical = sdf["forecast_lead_hours"].isin(LEAD_BUCKETS_V2["canonical_v21_all_leads"])
+            sdf = sdf.loc[~legacy_round1 | canonical]
         snap_frames.append(sdf)
 
     unverified_future_rows = 0
     post_valid_excluded_rows = 0
     all_rows_scored: list[dict[str, Any]] = []
+    generation_scores: list[dict[str, Any]] = []
     scored_prosp_init_ns: set[int] = set()
 
     if snap_frames and len(obs_df) > 0:
@@ -668,7 +742,7 @@ def verify_live_blind_test(
         # Temporal obs cutoff gate
         future_mask = snaps["forecast_valid_time_utc"] > obs_cut_ts
         unverified_future_rows = int(future_mask.sum())
-        snaps = snaps.loc[~future_mask].copy()
+        snaps = snaps.loc[~future_mask & (snaps["shadow_forecast_issued_utc"] <= obs_cut_ts)].copy()
 
         # Prospective strict admissibility gate: valid_time > cutoff_utc AND issued_utc < valid_time_utc
         is_prosp = snaps["cutoff_mode"].astype(str) == "prospective_strict"
@@ -684,18 +758,6 @@ def verify_live_blind_test(
             ["station_id", "valid_time_utc", "obs_t2m_c", "obs_wind_ms", "obs_tmax_24h_c", "obs_tmin_24h_c"]
         ].rename(columns={"valid_time_utc": "forecast_valid_time_utc"})
         paired = snaps.merge(obs_join, on=["station_id", "forecast_valid_time_utc"], how="inner", validate="m:1")
-
-        # Tag benchmark_section (strictly segregating Class-4 Open-Meteo!)
-        paired["benchmark_section"] = [
-            BENCHMARK_SECTION_CLASS4
-            if _is_class4_tag(str(mt), bool(ioa), str(pc))
-            else BENCHMARK_SECTION_OFFICIAL
-            for mt, ioa, pc in zip(
-                paired["model_tag"].tolist(),
-                paired["is_official_agency"].tolist(),
-                paired["provenance_class"].tolist(),
-            )
-        ]
 
         cohort_sets: dict[str, set[str]] = {
             "all_verified": set(),
@@ -730,6 +792,11 @@ def verify_live_blind_test(
             ]
             off_mask = ~pack.is_class4
             c4_mask = pack.is_class4
+            tag_codes = {tag: code for code, tag in enumerate(pack.uniq_tags)}
+            comparisons = [
+                (candidate, ref) for candidate, ref, target in PAIRED_GENERATION_COMPARISONS
+                if target == tvar and candidate in tag_codes and ref in tag_codes
+            ]
 
             for ih_label, ih_m in init_masks:
                 if not bool(np.any(ih_m)):
@@ -743,60 +810,65 @@ def verify_live_blind_test(
                         if not bool(np.any(cell_m)):
                             continue
 
-                        # Official & TP07 section
+                        stratum = dict(
+                            obs_col=obs_col,
+                            cutoff_mode=str(cmode),
+                            cutoff_channel=str(cchan),
+                            target_var=str(tvar),
+                            init_hour_label=ih_label,
+                            cohort_name=coh_name,
+                            lead_bucket=lb_name,
+                            draws=bootstrap_draws,
+                            seed=bootstrap_seed,
+                        )
                         off_idx = np.flatnonzero(cell_m & off_mask)
                         b_tag_off: str | None = None
                         if off_idx.size > 0:
-                            avail_off = [pack.uniq_tags[int(c)] for c in np.unique(pack.tag_code[off_idx]).tolist()]
-                            b_tag_off = _select_baseline_tag(avail_off, str(tvar))
-                            all_rows_scored.extend(
-                                _score_stratum_arrays(
-                                    pack,
-                                    off_idx,
-                                    obs_col=obs_col,
-                                    cutoff_mode=str(cmode),
-                                    cutoff_channel=str(cchan),
-                                    target_var=str(tvar),
-                                    init_hour_label=ih_label,
-                                    cohort_name=coh_name,
-                                    lead_bucket=lb_name,
-                                    benchmark_section=BENCHMARK_SECTION_OFFICIAL,
-                                    baseline_tag=b_tag_off,
-                                    scored_slot_init_ns_out=scored_prosp_init_ns,
-                                    draws=bootstrap_draws,
-                                    seed=bootstrap_seed,
-                                )
-                            )
+                            off_codes = pack.tag_code[off_idx]
+                            avail_off = {pack.uniq_tags[c] for c in np.unique(off_codes)}
+                            b_tag_off = _select_baseline_tag(list(avail_off))
+                            all_rows_scored.extend(_score_stratum_arrays(
+                                pack, off_idx, **stratum,
+                                benchmark_section=BENCHMARK_SECTION_OFFICIAL,
+                                baseline_tag=b_tag_off,
+                                scored_slot_init_ns_out=scored_prosp_init_ns,
+                            ))
 
-                        # Strictly segregated Class-4 Open-Meteo section (paired against same official baseline if available!)
+                            # Each comparison has its own reference and matched slots. Only
+                            # the candidate row carries metrics on that exact intersection.
+                            for candidate, ref in comparisons:
+                                if candidate not in avail_off or ref not in avail_off:
+                                    continue
+                                pair_idx = off_idx[(off_codes == tag_codes[candidate]) | (off_codes == tag_codes[ref])]
+                                pair_rows = _score_stratum_arrays(
+                                    pack, pair_idx, **stratum,
+                                    benchmark_section=BENCHMARK_SECTION_OFFICIAL,
+                                    baseline_tag=ref,
+                                )
+                                generation_scores.extend(row for row in pair_rows if row["model_tag"] == candidate)
+
+                        # Only use a non-TP08/TP085 official/legacy baseline as reference for Class-4.
                         c4_idx = np.flatnonzero(cell_m & c4_mask)
                         if c4_idx.size > 0:
-                            if b_tag_off is not None:
-                                b_tag_c4 = b_tag_off
-                                b_code_off = pack.uniq_tags.index(b_tag_off)
-                                base_off_idx = off_idx[pack.tag_code[off_idx] == b_code_off]
+                            non_tp08_off = (
+                                [t for t in avail_off if not t.startswith(("tp08_", "tp085_"))]
+                                if off_idx.size > 0
+                                else []
+                            )
+                            if non_tp08_off:
+                                b_tag_c4 = _select_baseline_tag(non_tp08_off)
+                                base_off_idx = off_idx[off_codes == tag_codes[b_tag_c4]]
                                 c4_eval_idx = np.concatenate([c4_idx, base_off_idx])
                             else:
-                                avail_c4 = [pack.uniq_tags[int(c)] for c in np.unique(pack.tag_code[c4_idx]).tolist()]
-                                b_tag_c4 = _select_baseline_tag(avail_c4, str(tvar))
+                                avail_c4 = [pack.uniq_tags[c] for c in np.unique(pack.tag_code[c4_idx])]
+                                b_tag_c4 = _select_baseline_tag(avail_c4)
                                 c4_eval_idx = c4_idx
-                            c4_res = _score_stratum_arrays(
-                                pack,
-                                c4_eval_idx,
-                                obs_col=obs_col,
-                                cutoff_mode=str(cmode),
-                                cutoff_channel=str(cchan),
-                                target_var=str(tvar),
-                                init_hour_label=ih_label,
-                                cohort_name=coh_name,
-                                lead_bucket=lb_name,
+                            all_rows_scored.extend(_score_stratum_arrays(
+                                pack, c4_eval_idx, **stratum,
                                 benchmark_section=BENCHMARK_SECTION_CLASS4,
                                 baseline_tag=b_tag_c4,
                                 scored_slot_init_ns_out=scored_prosp_init_ns,
-                                draws=bootstrap_draws,
-                                seed=bootstrap_seed,
-                            )
-                            all_rows_scored.extend(c4_res)
+                            ))
 
     scores_df = pd.DataFrame(all_rows_scored)
     if len(scores_df) > 0:
@@ -807,9 +879,6 @@ def verify_live_blind_test(
 
     # Calendar coverage audit (100% honest about physical 56-day winter requirement!)
     all_prosp_days = sorted({ts.date() for ts in prospective_cycles})
-    prospective_nonempty_in_window = [
-        ts for ts in prospective_nonempty_cycles if win_start_ts <= ts <= obs_cut_ts
-    ]
     prosp_days = sorted({ts.strftime("%Y-%m-%d") for ts in prospective_nonempty_in_window})
     prosp_weeks = {ts.tz_localize(None).to_period(BOOTSTRAP_WEEK_FREQ) for ts in prospective_nonempty_in_window}
     scored_in_window = sorted(ns for ns in scored_prosp_init_ns if win_start_ts.value <= ns <= obs_cut_ts.value)
@@ -879,10 +948,26 @@ def verify_live_blind_test(
                 .to_dict(orient="records"),
             }
 
+    # Keep the paired CSV readable even when the ledger has no overlapping generations.
+    paired_columns = [
+        "cutoff_mode", "cutoff_channel", "benchmark_section", "target_var", "init_hour", "cohort",
+        "lead_bucket", "model_tag", "baseline_tag", "n_rows", "n_stations", "n_cells", "n_cycles",
+        "n_weeks", "cell_mae", "baseline_cell_mae", "mae_gain_vs_baseline", "bootstrap_ci_defined",
+        "ci_lo", "ci_hi", "slot_set_sha256",
+    ]
+    generation_df = pd.DataFrame(generation_scores, columns=list(scores_df.columns) or paired_columns)
+    paired_headline = generation_df.loc[
+        (generation_df["init_hour"] == "all_00z_12z")
+        & (generation_df["cohort"] == "all_verified")
+        & (generation_df["lead_bucket"] == "all_leads"),
+        paired_columns,
+    ].to_dict(orient="records")
     summary = {
         "schema_version": "path_clite_v2_live_verification_v1",
         "generated_utc": format_utc_iso(utc_now()),
-        "obs_cutoff_utc": format_utc_iso(obs_cut_ts),
+        "obs_cutoff_utc": obs_cut_ts.isoformat().replace("+00:00", "Z"),
+        "benchmark_section_display_names": dict(BENCHMARK_SECTION_DISPLAY_NAMES),
+        "paired_tp08_vs_tp07": paired_headline,
         "ledger_verification": ledger_ver.to_dict(include_entries=False),
         "obs_summary": {
             "rows_within_cutoff": int(len(obs_df)),
@@ -902,9 +987,11 @@ def verify_live_blind_test(
     }
 
     csv_path = atomic_write_csv(scores_df, odir / "live_verification_scores.csv")
+    paired_path = atomic_write_csv(generation_df, odir / "live_verification_paired_tp08_vs_tp07.csv")
     json_path = atomic_write_json(summary, odir / "live_verification_summary.json")
     summary["output_files"] = {
         "scores_csv": str(csv_path),
+        "paired_tp08_vs_tp07_csv": str(paired_path),
         "summary_json": str(json_path),
     }
     return scores_df, json_sanitize(summary)

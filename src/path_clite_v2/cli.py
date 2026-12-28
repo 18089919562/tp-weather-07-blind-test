@@ -5,6 +5,7 @@ Subcommands:
 - `collect-forecasts` : Harvest forecasts for a cycle/wave with optional bounded pre-cutoff polling.
 - `collect-obs`       : Upgrade/update `live_obs_v2.parquet` (SYNOP `333` Tmax/Tmin + METAR).
 - `seal-cutoff`       : Run strict cutoff gate + `ShadowEngineV2` -> immutable snapshot + `ledger_chain.jsonl`.
+- `audit-registry`    : Verify the frozen model registry and its artifact lock.
 - `verify-ledger`     : Cryptographically verify entire `ledger_chain.jsonl` + all snapshots.
 - `verify-live`       : Verify ledger & score immutable snapshots against `live_obs_v2.parquet`.
 - `build-deploy-repo` : Assemble standalone `<30 MB` GitHub repo, smoke-test, and optionally push.
@@ -14,24 +15,28 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import pandas as pd
 
 from tp07_eval.common.config import enforce_pure_cpu
 
+from path_clite_v2.artifact_store import FrozenArtifactStore
 from path_clite_v2.collectors_v2 import collect_cycle_forecasts_v2
-from path_clite_v2.cutoff import compute_cutoff_utc, resolve_cycle_utc
+from path_clite_v2.cutoff import compute_cutoff_utc, resolve_cycle_utc, resolve_schedule_slot
 from path_clite_v2.deploy_repo import build_standalone_deploy_repo, deploy_repo_to_github
 from path_clite_v2.feature_bridge import export_standalone_seed_bundle, load_seed_bundle
 from path_clite_v2.ledger import verify_ledger_chain
 from path_clite_v2.live_verification import verify_live_blind_test
-from path_clite_v2.obs_collector_v2 import collect_live_obs_v2
+from path_clite_v2.obs_collector_v2 import collect_live_obs_v2, merge_live_obs_v2
+from path_clite_v2.registry import ShadowModelRegistry
 from path_clite_v2.schemas import (
     DEFAULT_EXTREMA_LEADS_V2,
     DEFAULT_LEADS_V2,
@@ -40,15 +45,19 @@ from path_clite_v2.schemas import (
     LIVE_OBS_FORBIDDEN_LEAD_COLS,
     LIVE_OBS_V2_PK,
     LIVE_OBS_V2_SCHEMA,
+    PathConfig,
     SHADOW_FORECASTS_V2_PK,
     SHADOW_FORECASTS_V2_SCHEMA,
     assert_safe_v2_output_path,
     atomic_write_json,
+    atomic_write_parquet,
+    empty_df_for_schema,
     format_utc_iso,
     json_sanitize,
     load_v2_stations,
     resolve_paths,
     to_utc_ns,
+    upsert_live_forecasts_v2,
     utc_now,
     validate_parquet_contract,
     write_dir_sha256sums,
@@ -72,6 +81,12 @@ def _cmd_export_seed(args: argparse.Namespace) -> int:
     res = export_standalone_seed_bundle(out, paths=paths, core_days=args.core_days, ext_days=args.ext_days)
     _print_json(res)
     return 0
+
+
+def _cmd_resolve_schedule(args: argparse.Namespace) -> int:
+    slot = resolve_schedule_slot(args.cron, args.created_at)
+    _print_json(slot)
+    return 2 if slot["status"] == "missed_schedule_slot" else 0
 
 
 def _cmd_collect_forecasts(args: argparse.Namespace) -> int:
@@ -107,7 +122,7 @@ def _cmd_collect_forecasts(args: argparse.Namespace) -> int:
         resume=not bool(args.no_resume),
     )
     _print_json(rep)
-    return 0
+    return 2 if rep["poll_attempts"] == 0 else 0
 
 
 def _cmd_collect_obs(args: argparse.Namespace) -> int:
@@ -124,6 +139,42 @@ def _cmd_collect_obs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_verified_registry(paths: PathConfig) -> ShadowModelRegistry:
+    if paths.bundle_dir is None or paths.registry_dir is None:
+        raise ValueError("A bundle with a model registry and artifact lock is required")
+    store = FrozenArtifactStore.from_bundle_dir(paths.bundle_dir)
+    registry = ShadowModelRegistry.load(paths.registry_dir / "model_registry.json", artifact_store=store)
+    registry.verify_all()
+    return registry
+
+
+def _cmd_audit_registry(args: argparse.Namespace) -> int:
+    try:
+        paths = resolve_paths(artifacts_dir=args.artifacts_dir, bundle_dir=args.bundle_dir, seed_dir=args.seed_dir)
+        registry = _load_verified_registry(paths)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _print_json({"valid": False, "error": str(exc)})
+        return 2
+    _print_json({
+        "valid": True,
+        "registry_sha256": registry.registry_sha256(),
+        "enabled_count": len(registry.enabled_specs()),
+        "disabled_count": len(registry.disabled_specs()),
+        "registered_model_bundles_sha256": registry.ledger_bundle_map(),
+    })
+    return 0
+
+
+def _read_live_forecasts(path: Path, expected_sha256: str | None) -> pd.DataFrame:
+    if expected_sha256 is None:
+        return pd.read_parquet(path) if path.is_file() else pd.DataFrame()
+    # Decode exactly the bytes covered by the workflow's pre-inference digest.
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("live_forecasts_v2.parquet SHA-256 mismatch before inference")
+    return pd.read_parquet(io.BytesIO(raw))
+
+
 def _seal_wait_seconds(now: pd.Timestamp, cutoff: pd.Timestamp) -> float:
     """Wait for a strictly later *whole* UTC second, as recorded by the ledger."""
     if cutoff - now > pd.Timedelta(seconds=120):
@@ -133,6 +184,11 @@ def _seal_wait_seconds(now: pd.Timestamp, cutoff: pd.Timestamp) -> float:
 
 
 def _cmd_seal_cutoff(args: argparse.Namespace) -> int:
+    if args.issued_utc is not None and str(args.cutoff_mode).strip().lower() == "prospective_strict":
+        raise ValueError(
+            "CLI --issued-utc override is forbidden in prospective_strict mode; "
+            "use real UTC wall clock or --cutoff-mode retroactive_catchup_audit."
+        )
     paths = resolve_paths(artifacts_dir=args.artifacts_dir, bundle_dir=args.bundle_dir, seed_dir=args.seed_dir)
     cycle_ts = resolve_cycle_utc(args.cycle_utc, cutoff_channel=args.cutoff_channel)
     if args.issued_utc is None:
@@ -142,10 +198,15 @@ def _cmd_seal_cutoff(args: argparse.Namespace) -> int:
     leads = _parse_int_csv(args.leads) if args.leads else list(DEFAULT_LEADS_V2)
     ext_leads = _parse_int_csv(args.extrema_leads) if args.extrema_leads is not None else list(DEFAULT_EXTREMA_LEADS_V2)
 
-    live_fc = pd.read_parquet(paths.live_forecasts_path) if paths.live_forecasts_path.is_file() else pd.DataFrame()
+    # For a ledger checkout the engine reads and decodes the verified bytes under its write lock.
+    git_input = (paths.artifacts_dir / ".git").exists() or args.require_git_ancestry or args.input_commit is not None
+    live_fc = None if git_input else _read_live_forecasts(paths.live_forecasts_path, args.input_live_forecasts_sha256)
     live_obs = pd.read_parquet(paths.live_obs_path) if paths.live_obs_path.is_file() else None
 
-    engine = ShadowEngineV2(paths=paths, enable_ext_t2m=not bool(args.no_ext_t2m), num_threads=2)
+    engine = ShadowEngineV2(
+        paths=paths, enable_ext_t2m=not args.no_ext_t2m, num_threads=2,
+        enable_tp08=not args.no_tp08, allow_tp08_app_18h=args.allow_tp08_app_18h,
+    )
     res = engine.seal_cutoff(
         live_fc,
         live_obs,
@@ -155,6 +216,13 @@ def _cmd_seal_cutoff(args: argparse.Namespace) -> int:
         issued_utc=args.issued_utc,
         target_leads=leads,
         extrema_leads=ext_leads,
+        tp08_extrema_leads=_parse_int_csv(args.tp08_extrema_leads) if args.tp08_extrema_leads is not None else None,
+        input_commit=args.input_commit,
+        input_live_forecasts_sha256=args.input_live_forecasts_sha256,
+        require_live_input_for_prospective=args.require_live_input_for_prospective,
+        v2_start_seq=args.v2_start_seq,
+        trusted_checkpoint=args.trusted_checkpoint,
+        require_git_ancestry=args.require_git_ancestry,
         append_consolidated=not bool(args.no_consolidated),
     )
     _print_json(res)
@@ -164,12 +232,34 @@ def _cmd_seal_cutoff(args: argparse.Namespace) -> int:
 def _cmd_verify_ledger(args: argparse.Namespace) -> int:
     paths = resolve_paths(artifacts_dir=args.artifacts_dir, bundle_dir=args.bundle_dir, seed_dir=args.seed_dir)
     lp = Path(args.ledger_path) if args.ledger_path else paths.ledger_path
+    if (args.trusted_anchor_seq is None) != (args.trusted_anchor_sha256 is None):
+        _print_json({"valid": False, "violations": ["Supply --trusted-anchor-seq and --trusted-anchor-sha256 together"]})
+        return 2
+    expected_bundles = None
+    expected_reg_sha = None
+    if bool(getattr(args, "verify_registry", False)):
+        try:
+            reg = _load_verified_registry(paths)
+            expected_bundles = reg.ledger_bundle_map()
+            expected_reg_sha = reg.registry_sha256()
+        except (OSError, ValueError, RuntimeError) as exc:
+            _print_json({"valid": False, "violations": [f"Registry verification failed: {exc}"]})
+            return 2
+    anchor = None if args.trusted_anchor_seq is None else (args.trusted_anchor_seq, args.trusted_anchor_sha256)
     ver = verify_ledger_chain(
         lp,
         base_dir=lp.parent,
         verify_parquet_contents=not bool(args.skip_parquet),
         require_nonempty=args.require_nonempty,
         expected_head_sha256=args.expected_head_sha256,
+        v2_start_seq=args.v2_start_seq,
+        trusted_checkpoint=args.trusted_checkpoint,
+        require_git_ancestry=args.require_git_ancestry,
+        trusted_anchor=anchor,
+        expected_min_entries=args.expected_min_entries,
+        expected_registered_bundles=expected_bundles,
+        expected_registry_sha256=expected_reg_sha,
+        strict_v1_23_keys=args.strict_v1_23_keys,
         raise_on_error=False,
     )
     _print_json(ver.to_dict(include_entries=bool(args.show_entries)))
@@ -182,12 +272,79 @@ def _cmd_verify_live(args: argparse.Namespace) -> int:
         paths=paths,
         obs_cutoff_utc=args.obs_cutoff_utc,
         bootstrap_draws=int(args.bootstrap_draws),
+        verify_registry=bool(getattr(args, "verify_registry", False)),
+        trusted_checkpoint=getattr(args, "trusted_checkpoint", None),
+        require_git_ancestry=args.require_git_ancestry,
+        v2_start_seq=getattr(args, "v2_start_seq", None),
     )
     _print_json(summary)
     return 0
 
 
+def _cmd_merge_live_parquet(args: argparse.Namespace) -> int:
+    """Safely merge non-seal live forecast/obs Parquet updates on top of remote branch state without touching ledger/snapshots."""
+    paths = resolve_paths(artifacts_dir=args.artifacts_dir, bundle_dir=args.bundle_dir, seed_dir=args.seed_dir)
+    out: dict[str, Any] = {}
+    if args.forecasts_parquet:
+        fp = Path(args.forecasts_parquet)
+        inc_fc = pd.read_parquet(fp) if fp.is_file() else empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
+        _, fc_info = upsert_live_forecasts_v2(inc_fc, paths.live_forecasts_path)
+        out["live_forecasts_v2"] = fc_info
+    if args.obs_parquet:
+        op = Path(args.obs_parquet)
+        base_obs = (
+            pd.read_parquet(paths.live_obs_path)
+            if paths.live_obs_path.is_file()
+            else empty_df_for_schema(LIVE_OBS_V2_SCHEMA)
+        )
+        inc_obs = pd.read_parquet(op) if op.is_file() else empty_df_for_schema(LIVE_OBS_V2_SCHEMA)
+        merged_obs = merge_live_obs_v2(base_obs, inc_obs)
+        obs_info = atomic_write_parquet(
+            merged_obs, paths.live_obs_path, LIVE_OBS_V2_SCHEMA, sort_by=LIVE_OBS_V2_PK,
+        )
+        out["live_obs_v2"] = obs_info
+    _print_json(out)
+    return 0
+
+
+def _deployment_succeeded(rep: Mapping[str, Any], *, push_requested: bool, dispatch_requested: bool) -> bool:
+    if not push_requested:
+        return True
+    if rep.get("remote_pushed") is not True:
+        return False
+    if dispatch_requested:
+        # A verified disabled writer cannot dispatch during the cutover.
+        if rep.get("workflow_dispatch_deferred") is True:
+            return (
+                rep.get("mode") == "upgrade-production"
+                and rep.get("writer_fence_verified") is True
+                and rep.get("writer_fence") == "workflow_disabled"
+                and rep.get("workflow_registered") is True
+                and rep.get("workflow_state") == "disabled_manually"
+                and rep.get("workflow_dispatch_triggered") is False
+            )
+        return (
+            rep.get("workflow_registered") is True
+            and rep.get("workflow_dispatch_triggered") is True
+            and rep.get("workflow_run_status") == "completed"
+            and rep.get("workflow_run_conclusion") == "success"
+        )
+    return True
+
+
 def _cmd_build_deploy_repo(args: argparse.Namespace) -> int:
+    from path_clite_v2.deploy_repo import check_new_repository_target, upgrade_production_repo
+
+    mode = getattr(args, "mode", "offline-test")
+    full_name = f"{args.owner}/{args.repo_name}"
+    if mode != "upgrade-production" and args.push_github:
+        check_new_repository_target(args.owner, args.repo_name)
+        if not bool(args.allow_create_repo):
+            raise RuntimeError(
+                f"Refusing --push-github in mode={mode!r} without explicit --allow-create-repo "
+                f"(target={full_name!r}). For existing repos use --mode upgrade-production."
+            )
+
     paths = resolve_paths(artifacts_dir=args.artifacts_dir, bundle_dir=args.bundle_dir, seed_dir=args.seed_dir)
     tmp_created = False
     if args.staging_dir:
@@ -197,21 +354,42 @@ def _cmd_build_deploy_repo(args: argparse.Namespace) -> int:
         tmp_created = True
 
     try:
-        build_info = build_standalone_deploy_repo(sdir, paths=paths)
-        if args.push_github:
-            rep = deploy_repo_to_github(
+        if mode == "upgrade-production":
+            dispatch_req = bool(args.push_github and not args.no_dispatch)
+            rep = upgrade_production_repo(
                 sdir,
-                build_info,
                 paths=paths,
                 owner=args.owner,
                 repo_name=args.repo_name,
-                private=bool(args.private),
-                trigger_dispatch=not bool(args.no_dispatch),
+                push_main=bool(args.push_github),
+                allow_production_upgrade=bool(args.push_github),
+                trigger_dispatch=dispatch_req,
                 wait_seconds=int(args.wait_seconds),
             )
             _print_json(rep)
+            if not _deployment_succeeded(rep, push_requested=bool(args.push_github), dispatch_requested=dispatch_req):
+                return 2
         else:
-            _print_json(build_info)
+            build_info = build_standalone_deploy_repo(sdir, paths=paths, mode=mode)
+            if args.push_github:
+                dispatch_req = not bool(args.no_dispatch)
+                rep = deploy_repo_to_github(
+                    sdir,
+                    build_info,
+                    paths=paths,
+                    owner=args.owner,
+                    repo_name=args.repo_name,
+                    private=bool(args.private),
+                    trigger_dispatch=dispatch_req,
+                    wait_seconds=int(args.wait_seconds),
+                    allow_create_repo=bool(args.allow_create_repo),
+                    forbid_existing_repo=True,
+                )
+                _print_json(rep)
+                if not _deployment_succeeded(rep, push_requested=True, dispatch_requested=dispatch_req):
+                    return 2
+            else:
+                _print_json(build_info)
     finally:
         if tmp_created and not args.keep_staging and sdir.exists():
             import shutil
@@ -319,7 +497,6 @@ def _cmd_run_m5_pipeline(args: argparse.Namespace) -> int:
                 cycle_utc=cyc,
                 cutoff_channel=ch,
                 cutoff_mode="retroactive_catchup_audit",
-                issued_utc=utc_now(),
                 target_leads=leads,
                 extrema_leads=ext_leads,
                 append_consolidated=True,
@@ -344,7 +521,6 @@ def _cmd_run_m5_pipeline(args: argparse.Namespace) -> int:
             cycle_utc=prosp_cycle,
             cutoff_channel=ch,
             cutoff_mode="prospective_strict",
-            issued_utc=utc_now(),
             target_leads=leads,
             extrema_leads=ext_leads,
             append_consolidated=True,
@@ -412,6 +588,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_seed.add_argument("--ext-days", type=int, default=180)
     p_seed.set_defaults(func=_cmd_export_seed)
 
+    p_slot = sub.add_parser("resolve-schedule", help="Bind a GitHub schedule to its original UTC slot")
+    p_slot.add_argument("--cron", required=True)
+    p_slot.add_argument("--created-at", required=True)
+    p_slot.set_defaults(func=_cmd_resolve_schedule)
+
     p_cf = sub.add_parser("collect-forecasts", help="Collect live forecasts for a cycle/wave")
     p_cf.add_argument("--cycle-utc", default="auto")
     p_cf.add_argument("--cutoff-channel", default="full", choices=["fast", "full"])
@@ -435,6 +616,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_co.add_argument("--ogimet-spacing-sec", type=float, default=4.6)
     p_co.set_defaults(func=_cmd_collect_obs)
 
+    p_ar = sub.add_parser("audit-registry", help="Verify every enabled model against the frozen artifact lock")
+    p_ar.set_defaults(func=_cmd_audit_registry)
+
     p_sc = sub.add_parser("seal-cutoff", help="Apply cutoff gate, run shadow engine, seal immutable snapshot + ledger")
     p_sc.add_argument("--cycle-utc", default="auto")
     p_sc.add_argument("--cutoff-channel", required=True, choices=["fast", "full"])
@@ -442,6 +626,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--issued-utc", default=None)
     p_sc.add_argument("--leads", default="6,12,24,48,72,120,168")
     p_sc.add_argument("--extrema-leads", default="24,48,72")
+    p_sc.add_argument("--tp08-extrema-leads", help="Comma-separated TP-0.8 UTC day-end leads in hours")
+    p_sc.add_argument("--input-commit", help="Ledger branch commit used for inference")
+    p_sc.add_argument("--input-live-forecasts-sha256", help="Required SHA-256 of the live forecast input if supplied")
+    p_sc.add_argument("--require-live-input-for-prospective", action="store_true")
+    p_sc.add_argument("--v2-start-seq", type=int, default=None)
+    p_sc.add_argument("--trusted-checkpoint", default=None)
+    p_sc.add_argument("--require-git-ancestry", action="store_true")
+    p_sc.add_argument("--allow-tp08-app-18h", action="store_true")
+    p_sc.add_argument("--no-tp08", action="store_true")
     p_sc.add_argument("--no-ext-t2m", action="store_true")
     p_sc.add_argument("--no-consolidated", action="store_true")
     p_sc.set_defaults(func=_cmd_seal_cutoff)
@@ -449,6 +642,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_vl = sub.add_parser("verify-ledger", help="Cryptographically verify ledger_chain.jsonl + all snapshots")
     p_vl.add_argument("--ledger-path", default=None)
     p_vl.add_argument("--expected-head-sha256", default=None)
+    p_vl.add_argument("--v2-start-seq", type=int)
+    p_vl.add_argument("--trusted-checkpoint")
+    p_vl.add_argument("--require-git-ancestry", action="store_true")
+    p_vl.add_argument("--trusted-anchor-seq", type=int)
+    p_vl.add_argument("--trusted-anchor-sha256")
+    p_vl.add_argument("--expected-min-entries", type=int)
+    p_vl.add_argument("--verify-registry", action="store_true", help="Bind v2 entries and checkpoint to verified bundle registry")
+    p_vl.add_argument("--strict-v1-23-keys", action="store_true")
     p_vl.add_argument("--skip-parquet", action="store_true")
     p_vl.add_argument("--require-nonempty", action="store_true", help="Reject a missing or empty ledger")
     p_vl.add_argument("--show-entries", action="store_true")
@@ -457,10 +658,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr = sub.add_parser("verify-live", help="Run rolling observation verification on verified ledger snapshots")
     p_vr.add_argument("--obs-cutoff-utc", default=None)
     p_vr.add_argument("--bootstrap-draws", type=int, default=2000)
+    p_vr.add_argument("--verify-registry", action="store_true")
+    p_vr.add_argument("--trusted-checkpoint", default=None)
+    p_vr.add_argument("--require-git-ancestry", action="store_true")
+    p_vr.add_argument("--v2-start-seq", type=int, default=None)
     p_vr.set_defaults(func=_cmd_verify_live)
+
+    p_ml = sub.add_parser("merge-live-parquet", help="Merge non-seal live forecast/obs Parquet updates on conflict recovery")
+    p_ml.add_argument("--forecasts-parquet", default=None)
+    p_ml.add_argument("--obs-parquet", default=None)
+    p_ml.set_defaults(func=_cmd_merge_live_parquet)
 
     p_dp = sub.add_parser("build-deploy-repo", help="Assemble standalone GitHub repo, smoke-test, and optionally push")
     p_dp.add_argument("--staging-dir", default=None)
+    p_dp.add_argument("--mode", choices=["offline-test", "upgrade-production"], default="offline-test")
+    p_dp.add_argument("--allow-create-repo", action="store_true")
     p_dp.add_argument("--keep-staging", action="store_true")
     p_dp.add_argument("--push-github", action="store_true")
     p_dp.add_argument("--owner", default="18089919562")

@@ -772,7 +772,7 @@ def build_causal_history_df(
 
     # Hard-lock HOLDOUT_9, RES_*, T22_*, TARGET* & future rows (NEVER allow their obs!)
     sids = comb["station_id"].astype(str)
-    hard_locked = sids.map(is_hard_cold_start_station) | (comb["forecast_valid_time"] > q_init)
+    hard_locked = sids.map(is_hard_cold_start_station).astype(bool) | (comb["forecast_valid_time"] > q_init)
     if "split" in comb.columns:
         hard_locked = hard_locked | comb["split"].astype(str).isin(["holdout_test", "research_aws"])
     comb = comb.loc[~hard_locked].copy().reset_index(drop=True)

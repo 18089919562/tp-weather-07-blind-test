@@ -1,0 +1,37 @@
+{
+  "config": {
+    "enabled": false,
+    "score_clip": 2.0,
+    "lambda_blend": 1.0,
+    "l2_reg": 1.0,
+    "huber_delta": 1.5,
+    "max_iter": 120
+  },
+  "feature_names": [
+    "dev_med",
+    "abs_dev_med",
+    "abs_dz_km",
+    "is_ens_family",
+    "ewma_mae_rel",
+    "ewma_std_rel",
+    "abs_ewma_drift",
+    "conf_rel",
+    "abs_dev_x_spread",
+    "lead_x_abs_dev",
+    "inv_mem_x_abs_dz"
+  ],
+  "theta": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "lambda_blend": 1.0
+}

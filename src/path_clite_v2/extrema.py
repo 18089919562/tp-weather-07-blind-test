@@ -39,8 +39,10 @@ from tp07_eval.official_pp.collectors import (
     NOAA_GFS_MIRRORS,
     PayloadArrival,
     ecmwf_payload_arrivals,
+    ifs_extrema_intervals_valid,
     group_timestamp_columns,
     payload_group_arrivals,
+    _ecmwf_source_for_url,
     _fetch_ecmwf_entries_parallel,
     _fetch_ecmwf_index_with_failover,
     parse_noaa_idx_ranges,
@@ -49,6 +51,8 @@ from tp07_eval.official_pp.http_utils import (
     MAX_HTTP_THREADS,
     build_http_session,
     decode_regular_ll_grib2_message,
+    matches_extrema_interval,
+    matches_grib_field,
     parse_http_last_modified,
     request_with_retry,
     split_grib2_messages,
@@ -56,7 +60,11 @@ from tp07_eval.official_pp.http_utils import (
     validate_single_grib2_message,
 )
 
-from path_clite_v2.schemas import combine_arrivals, exact_extrema_window_hours, forecast_group_arrival, to_utc_ns
+from path_clite_v2.schemas import (
+    NATIVE_12H_MOSMIX_MODELS, NATIVE_IFS_MODELS, canonicalize_live_models,
+    combine_arrivals, exact_extrema_window_hours, expected_native_extrema_window,
+    forecast_group_arrival, to_utc_ns, valid_native_extrema,
+)
 
 T_EXTREMA_MIN_C: Final[float] = -60.0
 T_EXTREMA_MAX_C: Final[float] = 50.0
@@ -287,11 +295,6 @@ def clamp_wind_non_negative(
 # 3. 24-Hour Forecast Extrema Aggregation (`lead_h >= 24`, Strictly Causal)
 # ---------------------------------------------------------------------------
 
-NATIVE_IFS_MODELS: Final[frozenset[str]] = frozenset({"ecmwf_ifs_0p1_hres", "ecmwf_ifs_hres"})
-NATIVE_6H_BLOCK_MODELS: Final[frozenset[str]] = frozenset({"noaa_gfs", "naefs_bc_geavg", "naefs_bc_ge50pt"})
-NATIVE_12H_MOSMIX_MODELS: Final[frozenset[str]] = frozenset({"dwd_mosmix_l"})
-
-
 def required_extrema_substeps_for_model(
     model_name: str,
     extrema_leads: Sequence[int],
@@ -360,7 +363,7 @@ def aggregate_24h_forecast_extrema(
     if not valid_targets:
         return pd.DataFrame(columns=out_cols)
 
-    df = admitted_df.copy()
+    df = canonicalize_live_models(admitted_df)
     if "is_spread" in df.columns:
         df = df.loc[~df["is_spread"].fillna(False).astype(bool)].copy()
     if "missing_reason" in df.columns:
@@ -371,6 +374,7 @@ def aggregate_24h_forecast_extrema(
     df["forecast_init_time_utc"] = to_utc_ns(df["forecast_init_time_utc"])
     df["forecast_valid_time_utc"] = to_utc_ns(df["forecast_valid_time_utc"])
     df["forecast_lead_hours"] = pd.to_numeric(df["forecast_lead_hours"]).astype(np.int16)
+    df["_native_ok"] = valid_native_extrema(df, admitted=True)
     rows: list[dict[str, Any]] = []
 
     for (mname, init_ts), grp in df.groupby(["model_name", "forecast_init_time_utc"], sort=True):
@@ -383,13 +387,7 @@ def aggregate_24h_forecast_extrema(
             by_station.setdefault(station, {}).setdefault(step, record)
 
         for lead in valid_targets:
-            native_hours = None
-            if mname in NATIVE_IFS_MODELS:
-                native_hours = 3 if lead <= 144 else 6
-            elif mname in NATIVE_6H_BLOCK_MODELS:
-                native_hours = 6
-            elif mname in NATIVE_12H_MOSMIX_MODELS:
-                native_hours = 12
+            native_hours = expected_native_extrema_window(mname, lead)
 
             # Try complete alternatives in preference order. Each native block
             # must span exactly its stride, so their union covers the full day.
@@ -409,9 +407,11 @@ def aggregate_24h_forecast_extrema(
                     if not all(step in records for step in steps):
                         continue
                     inputs = [records[step] for step in steps]
+                    if tx_col == "fc_tmax_c" and not all(r["_native_ok"] for r in inputs):
+                        continue
                     group = "t2m" if tx_col == tn_col else "extrema"
                     if group == "extrema" and any(
-                        exact_extrema_window_hours(r.get("fc_extrema_window_hours")) != stride
+                        exact_extrema_window_hours(r.get("fc_extrema_window_hours"), int16_bounds=True) != stride
                         for r in inputs
                     ):
                         continue
@@ -488,6 +488,7 @@ def fetch_ifs_extrema_steps(
     workers = max(1, min(int(max_workers), MAX_HTTP_THREADS))
     sess = session or build_http_session(ipv4_only=False, pool_maxsize=workers)
     rows: list[dict[str, Any]] = []
+    step_errors: dict[int, str] = {}
 
     try:
         for h in sorted({int(s) for s in steps if int(s) >= 3}):
@@ -496,6 +497,7 @@ def fetch_ifs_extrema_steps(
             src, _base, idx_rec, entries = _fetch_ecmwf_index_with_failover(sess, rel_base)
             m_idx = next((i for i, m in enumerate(ECMWF_MIRRORS) if m[0] == src), 0)
             if idx_rec.error_reason != "ok" or not entries:
+                step_errors[h] = str(idx_rec.error_reason or "empty_index")
                 continue
 
             # IFS uses mx2t3/mn2t3 for step <= 144h and mx2t6/mn2t6 for step > 144h!
@@ -503,6 +505,7 @@ def fetch_ifs_extrema_steps(
             want = {"2t", tx_key, tn_key}
             sel = [e for e in entries if e.get("param") in want and e.get("levtype") == "sfc"]
             if not sel:
+                step_errors[h] = "missing_extrema_param"
                 continue
 
             pairs, lm_ts, seen_ts, reason, grib_url = _fetch_ecmwf_entries_parallel(
@@ -516,7 +519,15 @@ def fetch_ifs_extrema_steps(
             )
             pdict = {str(e["param"]): vals for e, vals in pairs}
             if reason != "ok" or not want.intersection(pdict):
+                step_errors[h] = str(reason if reason != "ok" else "decode_error")
                 continue
+            if not ifs_extrema_intervals_valid(pairs, h):
+                step_errors[h] = "invalid_extrema_window"
+                pdict.pop(tx_key, None)
+                pdict.pop(tn_key, None)
+            elif any(k not in pdict or not np.isfinite(pdict[k]).all() for k in (tx_key, tn_key)):
+                step_errors[h] = "partial_extrema"
+            payload_src = _ecmwf_source_for_url(grib_url, fallback=src)
             groups, _ = ecmwf_payload_arrivals([e for e, _ in pairs])
             stamps = group_timestamp_columns(groups)
 
@@ -552,7 +563,7 @@ def fetch_ifs_extrema_steps(
                         "latitude": float(srow["latitude"]),
                         "longitude": float(srow["longitude"]),
                         "station_elev_m": float(srow["station_elev_m"]),
-                        "source": src,
+                        "source": payload_src,
                         "source_url": grib_url,
                     }
                 )
@@ -560,7 +571,9 @@ def fetch_ifs_extrema_steps(
         if own_sess:
             sess.close()
 
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    out.attrs["step_errors"] = step_errors
+    return out
 
 
 def fetch_gfs_extrema_blocks(
@@ -582,12 +595,14 @@ def fetch_gfs_extrema_blocks(
     workers = max(1, min(int(max_workers), MAX_HTTP_THREADS))
     sess = session or build_http_session(ipv4_only=False, pool_maxsize=workers)
     rows: list[dict[str, Any]] = []
+    step_errors: dict[int, str] = {}
 
-    def _fetch_one_step(h: int) -> list[dict[str, Any]]:
+    def _fetch_one_step(h: int) -> tuple[list[dict[str, Any]], str | None]:
         hhh = f"{h:03d}"
         rel_grib = f"gfs.{ymd}/{cc}/atmos/gfs.t{cc}z.pgrb2.0p25.f{hhh}"
         rel_idx = f"{rel_grib}.idx"
         idx_rec = None
+        last_err = "network_error"
         used_src, used_base = NOAA_GFS_MIRRORS[0]
         for src_tag, base in NOAA_GFS_MIRRORS:
             rec = request_with_retry(sess, "GET", f"{base}/{rel_idx}", timeout=(10.0, 25.0))
@@ -595,8 +610,9 @@ def fetch_gfs_extrema_blocks(
                 idx_rec = rec
                 used_src, used_base = src_tag, base
                 break
+            last_err = str(rec.error_reason or "network_error")
         if idx_rec is None:
-            return []
+            return [], last_err
 
         idx_entries = parse_noaa_idx_ranges(idx_rec.content.decode("utf-8", errors="replace"))
         # Match TMP (instantaneous), TMAX ({h-6}-{h} hour max fcst), TMIN ({h-6}-{h} hour min fcst)
@@ -612,29 +628,43 @@ def fetch_gfs_extrema_blocks(
                     matched[k] = ent
                     break
         if "tmax" not in matched and "tmin" not in matched:
-            return []
+            return [], "partial_extrema"
 
         grib_url = f"{used_base}/{rel_grib}"
         times: dict[str, PayloadArrival] = {}
         interp: dict[str, np.ndarray] = {}
+        range_errs: list[str] = []
         for k, ent in matched.items():
             rng = f"bytes={ent['start_byte']}-{ent['end_byte']}" if ent["end_byte"] is not None else f"bytes={ent['start_byte']}-"
             rec = request_with_retry(sess, "GET", grib_url, headers={"Range": rng}, timeout=(10.0, 35.0))
             if rec.error_reason != "ok" or not rec.content:
+                range_errs.append(str(rec.error_reason or "network_error"))
                 continue
             frames = split_grib2_messages(rec.content)
             if not frames:
+                range_errs.append("decode_error")
                 continue
             try:
                 clean = validate_single_grib2_message(frames[0])
                 vals_interp, _meta = decode_regular_ll_grib2_message(clean, slats, slons)
+                # Older NOAA samplers expose units only. Real decodes always carry identity keys.
+                if k in ("tmax", "tmin") and _meta.keys() - {"units"} and not matches_grib_field(_meta, k):
+                    return [], "decode_error"
+                if k in ("tmax", "tmin") and not matches_extrema_interval(_meta, h, 6):
+                    return [], "invalid_extrema_window"
                 interp[k] = vals_interp
                 times[k] = parse_http_last_modified(rec.headers.get("Last-Modified")), rec.wall_clock_seen_utc
             except Exception:
+                range_errs.append("decode_error")
                 continue
 
+        # Preserve a usable component, but signal an incomplete pair to the poller.
+        err = None
+        if any(k not in interp or not np.isfinite(interp[k]).all() for k in ("tmax", "tmin")):
+            retry_pref = ("http_404_not_published", "timeout", "network_error", "http_429_rate_limited")
+            err = next((e for e in retry_pref if e in range_errs), "partial_extrema")
         if "tmax" not in interp and "tmin" not in interp:
-            return []
+            return [], err
 
         vts = pd.Timestamp(init_ts + pd.Timedelta(hours=h)).as_unit("ns")
         done = utc_now()
@@ -668,7 +698,7 @@ def fetch_gfs_extrema_blocks(
                     "forecast_t2m_c": t2,
                     "fc_tmax_c": tx,
                     "fc_tmin_c": tn,
-                    "fc_extrema_window_hours": 6,
+                    "fc_extrema_window_hours": 6 if (np.isfinite(tx) or np.isfinite(tn)) else None,
                     "latitude": float(srow["latitude"]),
                     "longitude": float(srow["longitude"]),
                     "station_elev_m": float(srow["station_elev_m"]),
@@ -676,15 +706,19 @@ def fetch_gfs_extrema_blocks(
                     "source_url": grib_url,
                 }
             )
-        return step_rows
+        return step_rows, err
 
     try:
         clean_steps = sorted({int(s) for s in steps if int(s) >= 6 and int(s) % 6 == 0})
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for part in ex.map(_fetch_one_step, clean_steps):
+            for sh, (part, err) in zip(clean_steps, ex.map(_fetch_one_step, clean_steps)):
                 rows.extend(part)
+                if err is not None:
+                    step_errors[sh] = err
     finally:
         if own_sess:
             sess.close()
 
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    out.attrs["step_errors"] = step_errors
+    return out

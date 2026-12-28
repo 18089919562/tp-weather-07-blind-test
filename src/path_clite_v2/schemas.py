@@ -19,6 +19,8 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Final, Mapping, Sequence
 
@@ -166,6 +168,7 @@ FORBIDDEN_WRITE_ROOTS_V2: Final[tuple[Path, ...]] = (
     _DEVBOX_EVAL_ROOT.resolve(),
     Path("/home/antigravity/tp_weather_08").resolve(),
     Path("/home/antigravity/tp_weather_09_colab").resolve(),
+    Path("/home/antigravity/tp_weather_path_clite_v21").resolve(),
 )
 
 FORBIDDEN_WRITE_FILES_V2: Final[tuple[Path, ...]] = (
@@ -190,15 +193,17 @@ def assert_safe_v2_output_path(
     allowed_roots: Sequence[Path | str] | None = None,
 ) -> Path:
     """Block all read-only red-line paths while permitting portable devbox + CI artifacts dirs."""
-    resolved = Path(path).resolve()
-
-    for froot in FORBIDDEN_WRITE_ROOTS_V2:
-        if resolved == froot or resolved.is_relative_to(froot):
-            raise PermissionError(
-                f"Write blocked: {resolved} lies inside protected read-only root {froot}"
-            )
-    for ffile in FORBIDDEN_WRITE_FILES_V2:
-        if resolved == ffile:
+    # Preserve the original components. A later symlink or ".." can leave a
+    # protected tree and hide the traversal from a check of only the final path.
+    original = Path(path).absolute()
+    for component in (*reversed(original.parents), original):
+        resolved = component.resolve()
+        for froot in FORBIDDEN_WRITE_ROOTS_V2:
+            if resolved.is_relative_to(froot):
+                raise PermissionError(
+                    f"Write blocked: {resolved} lies inside protected read-only root {froot}"
+                )
+        if resolved in FORBIDDEN_WRITE_FILES_V2:
             raise PermissionError(f"Write blocked: {resolved} is a protected read-only file")
 
     if allowed_roots is not None:
@@ -242,6 +247,10 @@ class PathConfig:
     m4_live_forecasts_parquet: Path | None
     model_grid_elevations_parquet: Path | None
     devbox_readonly_available: bool
+    bundle_dir: Path | None = None
+    registry_dir: Path | None = None
+    tp08_t2m_dir: Path | None = None
+    tp08_extvars_dir: Path | None = None
 
 
 def resolve_paths(
@@ -324,6 +333,10 @@ def resolve_paths(
             m4_live_forecasts_parquet=None,
             model_grid_elevations_parquet=mge if mge.is_file() else None,
             devbox_readonly_available=devbox_avail,
+            bundle_dir=bdir,
+            registry_dir=bdir / "registry",
+            tp08_t2m_dir=bdir / "models" / "tp08_t2m_frozen",
+            tp08_extvars_dir=bdir / "models" / "tp08_extvars_frozen",
         )
 
     # Devbox default resolution (read-only inputs untouched; outputs under artifacts/path_clite_v2/)
@@ -339,6 +352,7 @@ def resolve_paths(
     )
     staging = _DEVBOX_D4_D8 / "data_staging"
     d1d3 = _DEVBOX_D4_D8 / "cache" / "d1_d3_readonly"
+    bdir = pkg_root / "bundle"
     return PathConfig(
         mode="devbox",
         artifacts_dir=art,
@@ -371,6 +385,10 @@ def resolve_paths(
             staging / "D4_地面观测与历史业务预报" / "station_metadata" / "model_grid_elevations.parquet"
         ).resolve(),
         devbox_readonly_available=devbox_avail,
+        bundle_dir=bdir,
+        registry_dir=bdir / "registry",
+        tp08_t2m_dir=bdir / "models" / "tp08_t2m_frozen",
+        tp08_extvars_dir=bdir / "models" / "tp08_extvars_frozen",
     )
 
 
@@ -717,20 +735,56 @@ SHADOW_FORECASTS_V2_SCHEMA: Final[pa.Schema] = pa.schema(
 # ---------------------------------------------------------------------------
 
 
-def exact_extrema_window_hours(value: Any, *, strict: bool = False) -> int | None:
-    """Keep only exact integer windows, before any numeric coercion can turn a bool into 1."""
-    if pd.isna(value):
+def exact_extrema_window_hours(
+    value: Any, *, strict: bool = False, int16_bounds: bool = False,
+) -> int | None:
+    """Parse exact hours without rounding decimal inputs or treating booleans as hours."""
+    def invalid() -> None:
+        if strict:
+            raise ValueError(f"fc_extrema_window_hours must be an exact integer, got {value!r}")
         return None
-    if not isinstance(value, (bool, np.bool_)):
-        try:
-            hours = float(value)
-        except (ValueError, TypeError, OverflowError):
-            hours = math.nan
-        if math.isfinite(hours) and hours.is_integer():
-            return int(hours)
-    if strict:
-        raise ValueError(f"fc_extrema_window_hours must be an exact integer, got {value!r}")
-    return None
+
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return invalid()
+    if isinstance(value, Integral):
+        result = int(value)
+    elif isinstance(value, (Decimal, str)):
+        if isinstance(value, str):
+            s = value.strip()
+            if not s:
+                return invalid()
+            try:
+                d = Decimal(s)
+            except (InvalidOperation, ValueError):
+                return invalid()
+        else:
+            d = value
+        if not d.is_finite():
+            return invalid()
+        if d.is_zero():
+            result = 0
+        else:
+            # Bound the exponent unconditionally before constructing a potentially huge int.
+            if abs(d.adjusted()) > 30:
+                return invalid()
+            if int16_bounds and not Decimal(-32768) <= d <= Decimal(32767):
+                return invalid()
+            if d != d.to_integral_value():
+                return invalid()
+            result = int(d)
+    elif isinstance(value, (float, np.floating)):
+        if np.isnan(value):
+            return None
+        if not np.isfinite(value) or value != np.trunc(value):
+            return invalid()
+        result = int(value)
+    else:
+        return invalid()
+    if int16_bounds and not -32768 <= result <= 32767:
+        return invalid()
+    return result
 
 
 def _series_to_arrow_strict(series: pd.Series, field: pa.Field) -> pa.Array:
@@ -755,7 +809,9 @@ def _series_to_arrow_strict(series: pd.Series, field: pa.Field) -> pa.Array:
                 vals_b.append(bool(v))
         arr = pa.array(vals_b, type=pa.bool_())
     elif pa.types.is_integer(ftype) and field.name == "fc_extrema_window_hours":
-        arr = pa.array([exact_extrema_window_hours(v, strict=True) for v in series], type=ftype)
+        arr = pa.array(
+            [exact_extrema_window_hours(v, strict=True, int16_bounds=True) for v in series], type=ftype
+        )
     elif pa.types.is_integer(ftype):
         num = pd.to_numeric(series, errors="coerce")
         vals_i: list[int | None] = []
@@ -829,6 +885,16 @@ def validate_parquet_contract(
         act_f = actual_schema.field(exp_f.name)
         if act_f.type != exp_f.type:
             raise ValueError(f"{p}: column {exp_f.name!r} type mismatch: {act_f.type} != {exp_f.type}")
+        if act_f.nullable != exp_f.nullable:
+            raise ValueError(
+                f"{p}: column {exp_f.name!r} nullability mismatch: "
+                f"nullable={act_f.nullable} != expected nullable={exp_f.nullable}"
+            )
+    if list(actual_schema.names) != list(expected_schema.names):
+        raise ValueError(
+            f"{p}: schema column names/order mismatch: "
+            f"actual={list(actual_schema.names)} != expected={list(expected_schema.names)}"
+        )
 
     tbl = pq.read_table(p)
     df = tbl.to_pandas()
@@ -861,6 +927,10 @@ def validate_parquet_contract(
         bad_cm = sorted(set(df["cutoff_mode"].dropna().astype(str)) - CUTOFF_MODES)
         if bad_cm:
             raise ValueError(f"{p}: unknown cutoff_mode values: {bad_cm}")
+    if "station_regime" in df.columns and len(df) > 0:
+        bad_sr = sorted(set(df["station_regime"].dropna().astype(str)) - STATION_REGIMES)
+        if bad_sr:
+            raise ValueError(f"{p}: unknown station_regime values: {bad_sr}")
     if "pred_value" in df.columns and len(df) > 0:
         pred_vals = pd.to_numeric(df["pred_value"], errors="coerce").to_numpy(dtype=np.float64)
         if np.any(~np.isfinite(pred_vals)):
@@ -993,8 +1063,12 @@ def recompute_effective_avail_and_tier(
     """Rebuild arrival times and downgrade tiers independently for each populated group."""
     out = df.copy()
     empty_ts = pd.Series(pd.NaT, index=out.index, dtype="datetime64[ns, UTC]")
+    all_group_ts_keys = {
+        f"{g}_{s}" for g in FORECAST_FIELD_GROUPS for s in ("first_seen_utc", "upstream_lm_utc")
+    }
     if _legacy_inherit_groups is None:
         _legacy_inherit_groups = _missing_group_timestamps(set(df.columns))
+    has_explicit_group_schema = len(_legacy_inherit_groups) < len(all_group_ts_keys)
     empty_tier = pd.Series(None, index=out.index, dtype=object)
     lm = to_utc_ns(out.get("upstream_last_modified_utc", empty_ts))
     fs = to_utc_ns(out.get("wall_clock_first_seen_utc", empty_ts))
@@ -1005,14 +1079,39 @@ def recompute_effective_avail_and_tier(
         lm, fs, ok, out.get("availability_tier", empty_tier)
     )
 
+    other_non_aux_cols = [
+        col for g, vals in FORECAST_FIELD_GROUPS.items() if g != "aux" for col in vals if col in out
+    ]
+    other_non_aux_pop = (
+        out[other_non_aux_cols].notna().any(axis=1)
+        if other_non_aux_cols
+        else pd.Series(False, index=out.index, dtype=bool)
+    )
+    sp_pop = (
+        out["fc_sp_hpa"].notna()
+        if "fc_sp_hpa" in out
+        else pd.Series(False, index=out.index, dtype=bool)
+    )
+
     for group, values in FORECAST_FIELD_GROUPS.items():
         populated = out[[col for col in values if col in out]].notna().any(axis=1)
         lm_key, fs_key = f"{group}_upstream_lm_utc", f"{group}_first_seen_utc"
         tier_key = f"{group}_availability_tier"
         # Legacy fallback is per column. A present column containing NaT is
         # explicit evidence that this group's timestamp is unknown.
-        group_fs = (fs if fs_key in _legacy_inherit_groups else to_utc_ns(out[fs_key])).where(populated)
-        group_lm = (lm if lm_key in _legacy_inherit_groups else to_utc_ns(out[lm_key])).where(populated)
+        # Never let populated fc_sp_hpa inherit row-level clocks from non-aux
+        # fields or partial group-timestamp schemas without explicit aux_* provenance.
+        block_aux_sp_inherit = (
+            (sp_pop & (other_non_aux_pop | has_explicit_group_schema))
+            if group == "aux"
+            else pd.Series(False, index=out.index, dtype=bool)
+        )
+        inherit_fs = (fs_key in _legacy_inherit_groups) & ~block_aux_sp_inherit
+        inherit_lm = (lm_key in _legacy_inherit_groups) & ~block_aux_sp_inherit
+        raw_fs = to_utc_ns(out[fs_key]) if fs_key in out else empty_ts
+        raw_lm = to_utc_ns(out[lm_key]) if lm_key in out else empty_ts
+        group_fs = fs.where(inherit_fs, raw_fs).where(populated)
+        group_lm = lm.where(inherit_lm, raw_lm).where(populated)
         prior = out.get(tier_key, empty_tier).fillna(out["availability_tier"])
         if fs_key in _legacy_inherit_groups or lm_key in _legacy_inherit_groups:
             prior = prior.mask(out["availability_tier"].eq("live_unavailable"), "live_unavailable")
@@ -1052,7 +1151,83 @@ def combine_arrivals(items: Sequence[Arrival]) -> Arrival:
     return latest(0), latest(1), latest(2), tier
 
 
-def normalize_live_forecasts_v2_df(df: pd.DataFrame) -> pd.DataFrame:
+CANONICAL_MODEL_ALIASES: Final[dict[str, str]] = {"naefs_bc_gemed": "naefs_bc_ge50pt"}
+NATIVE_IFS_MODELS: Final = frozenset({"ecmwf_ifs_0p1_hres", "ecmwf_ifs_hres"})
+NATIVE_6H_BLOCK_MODELS: Final = frozenset({"noaa_gfs", "naefs_bc_geavg", "naefs_bc_ge50pt"})
+NATIVE_12H_MOSMIX_MODELS: Final = frozenset({"dwd_mosmix_l"})
+
+
+def canonical_model_name(name: str) -> str:
+    return CANONICAL_MODEL_ALIASES.get(name, name)
+
+
+def expected_native_extrema_window(model_name: str, lead_h: int) -> int | None:
+    model_name = canonical_model_name(model_name)
+    if model_name in NATIVE_IFS_MODELS:
+        return 3 if lead_h <= 144 else 6
+    if model_name in NATIVE_6H_BLOCK_MODELS:
+        return 6
+    if model_name in NATIVE_12H_MOSMIX_MODELS:
+        return 12
+    return None
+
+
+def valid_native_extrema(frame: pd.DataFrame, *, admitted: bool = False) -> pd.Series:
+    """Check native measurements and, before cutoff admission, strict group provenance.
+
+    Aggregation receives already gated rows, which may be retrospective.
+    """
+    required = {"model_name", "forecast_lead_hours", "fc_tmax_c", "fc_tmin_c", "fc_extrema_window_hours"}
+    if not admitted:
+        required.update({"missing_reason", "extrema_upstream_lm_utc", "extrema_first_seen_utc",
+                         "extrema_effective_avail_utc", "extrema_availability_tier"})
+    if not required <= set(frame):
+        return pd.Series(False, index=frame.index)
+    tx, tn = (pd.to_numeric(frame[col], errors="coerce") for col in ("fc_tmax_c", "fc_tmin_c"))
+    windows = pd.Series([
+        (expected := expected_native_extrema_window(name, lead)) is not None
+        and exact_extrema_window_hours(window) == expected
+        for name, lead, window in zip(frame.model_name, frame.forecast_lead_hours, frame.fc_extrema_window_hours)
+    ], index=frame.index, dtype=bool)
+    valid = windows & np.isfinite(tx) & np.isfinite(tn) & tx.ge(tn - 1e-9)
+    if admitted:
+        return valid.fillna(False)
+    return (
+        valid & frame["missing_reason"].eq("ok") & frame["extrema_first_seen_utc"].notna() & frame["extrema_effective_avail_utc"].notna()
+        & frame["extrema_upstream_lm_utc"].notna()
+        & frame["extrema_availability_tier"].eq("live_wallclock_verified")
+    ).fillna(False)
+
+
+def _forecast_tie_breakers(df: pd.DataFrame) -> list[str]:
+    # Schema order is independent of the order of both rows and input columns.
+    return ["_is_alias", *(c for c in LIVE_FORECASTS_V2_SCHEMA.names
+                           if c in df and c not in LIVE_FORECASTS_V2_PK)]
+
+
+def canonicalize_live_models(df: pd.DataFrame) -> pd.DataFrame:
+    """Resolve median collisions even for partial, in-memory frames before gating."""
+    if df is None or df.empty or "model_name" not in df:
+        return df
+    alias = df["model_name"].isin(CANONICAL_MODEL_ALIASES)
+    median = alias | df["model_name"].isin(CANONICAL_MODEL_ALIASES.values())
+    pk = list(LIVE_FORECASTS_V2_PK)
+    out = df.copy()
+    if alias.any():
+        out["model_name"] = out["model_name"].replace(CANONICAL_MODEL_ALIASES)
+    if not set(pk) <= set(out) or not out.loc[median, pk].duplicated().any():
+        return out
+    rows = out.loc[median].copy()
+    rows["_is_alias"] = alias.loc[median].astype(np.int8)
+    rows["_failed"] = rows["missing_reason"].ne("ok") if "missing_reason" in rows else False
+    lm, fs = "upstream_last_modified_utc", "wall_clock_first_seen_utc"
+    rows["_undated"] = rows[lm].isna() if lm in rows else True
+    order = [*pk, "_failed", "_undated", *([fs] if fs in rows else []), *_forecast_tie_breakers(rows)]
+    best = rows.sort_values(list(dict.fromkeys(order))).drop_duplicates(pk)
+    return pd.concat([out.loc[~median], best[out.columns]], ignore_index=True)
+
+
+def normalize_live_forecasts_v2_df(df: pd.DataFrame, *, _for_upsert: bool = False) -> pd.DataFrame:
     """Normalize a forecast DataFrame to the exact `LIVE_FORECASTS_V2_SCHEMA`."""
     if df is None or len(df) == 0:
         return empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
@@ -1083,7 +1258,8 @@ def normalize_live_forecasts_v2_df(df: pd.DataFrame) -> pd.DataFrame:
         out[ts_col] = to_utc_ns(out[ts_col])
 
     out["fc_extrema_window_hours"] = pd.array(
-        [exact_extrema_window_hours(v) for v in out["fc_extrema_window_hours"]], dtype="Int16"
+        [exact_extrema_window_hours(v, strict=False, int16_bounds=True) for v in out["fc_extrema_window_hours"]],
+        dtype="Int16",
     )
 
     # Ensure non-spread wind values are clamped >= 0.0 (mapping non-finite to NaN & -0.0 -> +0.0) while preserving fc_wind_raw_ms
@@ -1098,15 +1274,53 @@ def normalize_live_forecasts_v2_df(df: pd.DataFrame) -> pd.DataFrame:
     out["fc_wind_raw_ms"] = raw_w
     out["fc_wind_ms"] = clamped_w
 
+    # An explicit missing clock in a persisted group cannot be reconstructed
+    # from the other clocks. Raw provider frames omit derived clocks entirely.
+    if "wind_effective_avail_utc" in existing_input_cols:
+        unknown = out.wind_effective_avail_utc.isna() & out.fc_wind_ms.notna()
+        if unknown.any():
+            out.loc[unknown, "wind_availability_tier"] = "live_unavailable"
+    if "extrema_effective_avail_utc" in existing_input_cols:
+        clocks = ["extrema_first_seen_utc", "extrema_effective_avail_utc", "extrema_availability_tier"]
+        unknown = out[clocks].isna().any(axis=1) & out[["fc_tmax_c", "fc_tmin_c"]].notna().any(axis=1)
+        if unknown.any():
+            out.loc[unknown, "extrema_availability_tier"] = "live_unavailable"
     out = recompute_effective_avail_and_tier(
         out, _legacy_inherit_groups=_missing_group_timestamps(existing_input_cols)
     )
-    return out[[f.name for f in LIVE_FORECASTS_V2_SCHEMA]]
+    out = out[LIVE_FORECASTS_V2_SCHEMA.names]
+    if _for_upsert:
+        # Retain all donors and the original spelling until the merge is ranked.
+        out["_is_alias"] = out["model_name"].isin(CANONICAL_MODEL_ALIASES).astype(np.int8)
+        out["model_name"] = out["model_name"].replace(CANONICAL_MODEL_ALIASES)
+        return out
+    return canonicalize_live_models(out)
+
+
+def complete_ensemble_inventory(frame: pd.DataFrame) -> pd.Series:
+    """Only ensemble means require a count. Absent and null counts fail closed."""
+    from tp07_eval.official_pp.collectors import ENSEMBLE_MEMBER_COUNTS
+
+    expected = frame.model_name.map(ENSEMBLE_MEMBER_COUNTS)
+    counts = frame.get("n_members", pd.Series(pd.NA, index=frame.index, dtype="Int16"))
+    return expected.isna() | counts.eq(expected).fillna(False)
+
+
+def quarantine_incomplete_ensembles(frame: pd.DataFrame) -> None:
+    """Apply the production inventory contract before merging or admitting a cached mean."""
+    incomplete = frame.missing_reason.eq("ok") & ~complete_ensemble_inventory(frame)
+    if incomplete.any():
+        frame.loc[incomplete, "missing_reason"] = "incomplete_ensemble"
+        columns = [c for group in FORECAST_FIELD_GROUPS.values() for c in group if c in frame]
+        frame.loc[incomplete, columns] = np.nan
+        frame.loc[incomplete, "upstream_last_modified_utc"] = pd.NaT
 
 
 def upsert_live_forecasts_v2(
     new_df: pd.DataFrame,
     dest_path: Path | str,
+    *,
+    repair_windowless_extrema: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Hardened upsert into `live_forecasts_v2.parquet`:
 
@@ -1114,14 +1328,15 @@ def upsert_live_forecasts_v2(
     1. NEVER overwrites an existing `missing_reason == "ok"` row with a non-`"ok"` row.
     2. Preserves the earliest non-null `wall_clock_first_seen_utc` across waves for every PK.
     3. For existing `"ok"` rows receiving another `"ok"` row, preserves original `"ok"` values and
-       earliest `wall_clock_first_seen_utc`. Only entirely empty field groups may be filled.
+       earliest `wall_clock_first_seen_utc`. Incomplete native extrema pairs can be recovered
+       atomically from a complete, verified group with its own arrival timestamps.
     4. ALWAYS recomputes `effective_avail_utc` and `availability_tier` from preserved timestamps!
     """
     safe_dest = assert_safe_v2_output_path(dest_path)
-    inc = normalize_live_forecasts_v2_df(new_df)
+    inc = normalize_live_forecasts_v2_df(new_df, _for_upsert=True)
 
     if safe_dest.is_file():
-        old = normalize_live_forecasts_v2_df(pd.read_parquet(safe_dest))
+        old = normalize_live_forecasts_v2_df(pd.read_parquet(safe_dest), _for_upsert=True)
     else:
         old = empty_df_for_schema(LIVE_FORECASTS_V2_SCHEMA)
 
@@ -1130,38 +1345,66 @@ def upsert_live_forecasts_v2(
         return old, info
 
     pk = list(LIVE_FORECASTS_V2_PK)
+    # Quarantine old subset means even if another poll is incomplete. Invalid
+    # rows cannot donate measurements or receipt times to a later full mean.
+    for frame in (old, inc):
+        quarantine_incomplete_ensembles(frame)
+
     old["_origin"] = 0
     inc["_origin"] = 1
     comb = pd.concat([old, inc], axis=0, ignore_index=True)
+    comb["_is_alias"] = comb["_is_alias"].fillna(0).astype(np.int8)
 
-    # Track earliest wall_clock_first_seen_utc per PK across ALL attempts (only among ok rows if any ok exists)
+    # Track earliest wall_clock_first_seen_utc per PK across ALL attempts (matched to winner LM class)
     comb["_is_ok"] = (comb["missing_reason"].astype(str) == "ok").astype(np.int8)
+    # An authoritative "ok" row with non-NaT upstream_last_modified_utc upgrades an earlier
+    # NaT-LM fallback "ok" row (e.g., ECMWF_DATA_INT), while keeping all dated "ok" rows
+    # strictly immutable (preventing late-catchup laundering!).
+    comb["_has_lm_ok"] = ((comb["_is_ok"] == 1) & comb["upstream_last_modified_utc"].notna()).astype(np.int8)
     comb["_fs_ns"] = comb["wall_clock_first_seen_utc"].astype("int64")
 
     # Sort so the winning row for each PK comes FIRST:
     # 1) _is_ok DESC (so "ok" ALWAYS beats non-"ok"!),
-    # 2) For "ok" rows: _origin ASC (keep original existing "ok" immutable!), then earliest _fs_ns ASC
-    # 3) For non-"ok" rows: _origin DESC (keep latest failure status for diagnostics), preserving earliest _fs_ns
+    # 2) _has_lm_ok DESC (authoritative dated "ok" upgrades NaT-LM fallback "ok"),
+    # 3) For "ok" rows: _origin ASC (keep original existing dated "ok" immutable!), then earliest _fs_ns ASC
+    # 4) For non-"ok" rows: _origin DESC (keep latest failure status for diagnostics), preserving earliest _fs_ns
     comb["_rank_origin"] = np.where(comb["_is_ok"] == 1, comb["_origin"], -comb["_origin"])
+    # An old alias cannot win an exact timestamp tie just because it was cached.
+    if comb["_is_alias"].any():
+        same = [*pk, "missing_reason", "upstream_last_modified_utc", "_fs_ns"]
+        ties = comb.groupby(same, dropna=False, sort=False)
+        has_alias = ties["_is_alias"].transform("max").eq(1)
+        comb["_rank_origin"] = comb["_rank_origin"].mask(has_alias, ties["_rank_origin"].transform("min"))
+    tie = _forecast_tie_breakers(comb)
     comb = comb.sort_values(
-        by=[*pk, "_is_ok", "_rank_origin", "_fs_ns"],
-        ascending=[True] * len(pk) + [False, True, True],
+        by=[*pk, "_is_ok", "_has_lm_ok", "_rank_origin", "_fs_ns", *tie],
+        ascending=[True] * len(pk) + [False, False, True, True] + [True] * len(tie),
         kind="mergesort",
     )
 
-    # Compute earliest wall_clock_first_seen_utc per PK (among ok rows if any ok exists, else all rows)
+    # Compute earliest wall_clock_first_seen_utc per PK separately for LM-dated vs NaT-LM ok rows
+    # so an earlier NaT-LM DATA_INT fallback never poisons a recovered AWS_S3/GCS first_seen timestamp.
     ok_rows = comb[comb["_is_ok"] == 1]
-    earliest_ok_fs = ok_rows.groupby(pk, sort=False)["wall_clock_first_seen_utc"].min() if len(ok_rows) else None
+    lm_ok_rows = ok_rows[ok_rows["_has_lm_ok"] == 1]
+    earliest_lm_ok_fs = lm_ok_rows.groupby(pk, sort=False)["wall_clock_first_seen_utc"].min() if len(lm_ok_rows) else None
+    earliest_any_ok_fs = ok_rows.groupby(pk, sort=False)["wall_clock_first_seen_utc"].min() if len(ok_rows) else None
 
     dedup = comb.drop_duplicates(subset=pk, keep="first").copy()
-    if earliest_ok_fs is not None and len(earliest_ok_fs) > 0:
+    if earliest_any_ok_fs is not None and len(earliest_any_ok_fs) > 0:
         pk_idx = pd.MultiIndex.from_frame(dedup[pk])
-        mapped_fs = earliest_ok_fs.reindex(pk_idx).to_numpy()
-        has_mapped = pd.notna(mapped_fs) & (dedup["_is_ok"].to_numpy() == 1)
         cur_fs = dedup["wall_clock_first_seen_utc"].to_numpy()
-        dedup["wall_clock_first_seen_utc"] = pd.to_datetime(
-            np.where(has_mapped, mapped_fs, cur_fs), utc=True
-        ).as_unit("ns")
+        has_lm_win = (dedup["_is_ok"].to_numpy() == 1) & (dedup["_has_lm_ok"].to_numpy() == 1)
+        no_lm_win = (dedup["_is_ok"].to_numpy() == 1) & (dedup["_has_lm_ok"].to_numpy() == 0)
+        mapped = cur_fs.copy()
+        if earliest_lm_ok_fs is not None and len(earliest_lm_ok_fs) > 0 and bool(np.any(has_lm_win)):
+            m_lm = earliest_lm_ok_fs.reindex(pk_idx).to_numpy()
+            use_lm = has_lm_win & pd.notna(m_lm)
+            mapped = np.where(use_lm, m_lm, mapped)
+        if bool(np.any(no_lm_win)):
+            m_any = earliest_any_ok_fs.reindex(pk_idx).to_numpy()
+            use_any = no_lm_win & pd.notna(m_any)
+            mapped = np.where(use_any, m_any, mapped)
+        dedup["wall_clock_first_seen_utc"] = pd.to_datetime(mapped, utc=True).as_unit("ns")
 
     # Recompute winning row's canonical tier BEFORE evaluating partial-row backfill eligibility
     dedup = recompute_effective_avail_and_tier(dedup)
@@ -1187,29 +1430,99 @@ def upsert_live_forecasts_v2(
         within_1h = both_ts & ((donor_fs.astype("int64").to_numpy() - win_fs.astype("int64").to_numpy()) <= win_ns)
         eligible_ok = ok_join.loc[(~win_is_wc) | (donor_is_wc & within_1h)]
 
+        # A resumed wind request can succeed well after the temperature wave.
+        # Copy only complete, independently dated wind groups, never their row clocks.
+        ens = dedup.model_name.isin(("ecmwf_aifs_ens_mean", "ecmwf_aifs_ens_cf", "ecmwf_ifs_0p1_ens_mean"))
+        repair = ens & dedup["_is_ok"].eq(1) & (
+            dedup.fc_wind_ms.isna() | dedup.wind_first_seen_utc.isna() | dedup.wind_upstream_lm_utc.isna()
+            | dedup.wind_availability_tier.eq("live_unavailable")
+        )
+        if repair.any():
+            donors = ok_rows.loc[np.isfinite(ok_rows.fc_wind_ms) & ok_rows.wind_first_seen_utc.notna()
+                                 & ok_rows.wind_upstream_lm_utc.notna()
+                                 & ok_rows.wind_availability_tier.eq("live_wallclock_verified")]
+            donors = donors.drop_duplicates(pk).set_index(pk)
+            keys = pd.MultiIndex.from_frame(dedup[pk])
+            target = repair.to_numpy() & keys.isin(donors.index)
+            if target.any():
+                wind = donors.reindex(keys[target])
+                wind.index = dedup.index[target]
+                cols = [*FORECAST_FIELD_GROUPS["wind"], "wind_first_seen_utc", "wind_upstream_lm_utc",
+                        "wind_effective_avail_utc", "wind_availability_tier"]
+                dedup.loc[target, cols] = wind[cols]
+
         if len(eligible_ok) > 0:
             pk_idx = pd.MultiIndex.from_frame(dedup[pk])
+            native = dedup.model_name.isin(NATIVE_IFS_MODELS | NATIVE_6H_BLOCK_MODELS | NATIVE_12H_MOSMIX_MODELS)
             # Each group has one set of timestamps, so every value (including
             # nulls) must come from the same wave. Elevation is independent.
             for group, cols in [*FORECAST_FIELD_GROUPS.items(), (None, ("model_grid_elevation_m",))]:
                 group_empty = dedup[list(cols)].isna().all(axis=1) & dedup["_is_ok"].eq(1)
-                if not group_empty.any():
-                    continue
-                populated = eligible_ok[list(cols)].notna().any(axis=1)
-                first = eligible_ok.loc[populated].drop_duplicates(pk, keep="first").set_index(pk)
-                target = group_empty.to_numpy() & pk_idx.isin(first.index)
-                if not target.any():
-                    continue
-                donor = first.reindex(pk_idx[target])
-                donor.index = dedup.index[target]
-                copy_cols = list(cols)
-                if group is not None:
-                    copy_cols.extend(f"{group}_{suffix}" for suffix in (
-                        "upstream_lm_utc", "first_seen_utc", "effective_avail_utc", "availability_tier",
-                    ))
-                dedup.loc[target, copy_cols] = donor[copy_cols]
+                if group == "extrema":
+                    # Native rows use the atomic path below, including empty groups.
+                    group_empty &= ~native
+                if group_empty.any():
+                    populated = eligible_ok[list(cols)].notna().any(axis=1)
+                    first = eligible_ok.loc[populated].drop_duplicates(pk, keep="first").set_index(pk)
+                    target = group_empty.to_numpy() & pk_idx.isin(first.index)
+                    if target.any():
+                        donor = first.reindex(pk_idx[target])
+                        donor.index = dedup.index[target]
+                        copy_cols = list(cols)
+                        if group is not None:
+                            copy_cols.extend(f"{group}_{suffix}" for suffix in (
+                                "upstream_lm_utc", "first_seen_utc", "effective_avail_utc", "availability_tier",
+                            ))
+                        dedup.loc[target, copy_cols] = donor[copy_cols]
 
-    dedup = dedup.drop(columns=["_origin", "_is_ok", "_fs_ns", "_rank_origin"])
+                if group is not None:
+                    group_nat_lm = (
+                        dedup["_is_ok"].eq(1)
+                        & dedup[list(cols)].notna().any(axis=1)
+                        & dedup[f"{group}_upstream_lm_utc"].isna()
+                    )
+                    if group == "extrema":
+                        group_nat_lm &= ~native
+                    if group_nat_lm.any():
+                        upg_donors = eligible_ok.loc[
+                            eligible_ok[list(cols)].notna().any(axis=1)
+                            & eligible_ok[f"{group}_upstream_lm_utc"].notna()
+                            & eligible_ok[f"{group}_availability_tier"].eq("live_wallclock_verified")
+                        ]
+                        if len(upg_donors) > 0:
+                            first_u = upg_donors.drop_duplicates(pk, keep="first").set_index(pk)
+                            t_upg = group_nat_lm.to_numpy() & pk_idx.isin(first_u.index)
+                            if t_upg.any():
+                                d_u = first_u.reindex(pk_idx[t_upg])
+                                d_u.index = dedup.index[t_upg]
+                                copy_cols = [
+                                    *cols,
+                                    *(f"{group}_{s}" for s in (
+                                        "upstream_lm_utc", "first_seen_utc", "effective_avail_utc", "availability_tier",
+                                    )),
+                                ]
+                                dedup.loc[t_upg, copy_cols] = d_u[copy_cols]
+
+            # Never splice a later component onto the earlier group's arrival.
+            # The entire native pair, window and clocks must travel together.
+            pair = ["fc_tmax_c", "fc_tmin_c"]
+
+            partial = native & dedup["_is_ok"].eq(1) & ~valid_native_extrema(dedup)
+            if not repair_windowless_extrema:
+                # A legacy pair without any declared window is immutable in
+                # ordinary merges. Collector retries can replace it as a unit.
+                partial &= ~(dedup.fc_extrema_window_hours.isna() & dedup[pair].notna().all(axis=1))
+            if partial.any():
+                complete = eligible_ok.loc[valid_native_extrema(eligible_ok)].drop_duplicates(pk).set_index(pk)
+                target = partial.to_numpy() & pk_idx.isin(complete.index)
+                if target.any():
+                    donor = complete.reindex(pk_idx[target])
+                    donor.index = dedup.index[target]
+                    cols = [*FORECAST_FIELD_GROUPS["extrema"], "extrema_upstream_lm_utc",
+                            "extrema_first_seen_utc", "extrema_effective_avail_utc", "extrema_availability_tier"]
+                    dedup.loc[target, cols] = donor[cols]
+
+    dedup = dedup.drop(columns=["_origin", "_is_ok", "_has_lm_ok", "_fs_ns", "_rank_origin"])
     dedup = normalize_live_forecasts_v2_df(dedup)
     info = atomic_write_parquet(dedup, safe_dest, LIVE_FORECASTS_V2_SCHEMA, sort_by=LIVE_FORECASTS_V2_PK)
     return dedup, info
@@ -1246,18 +1559,37 @@ def _values_equal_strict(a: Any, b: Any) -> bool:
         return True
     if pd.isna(a) or pd.isna(b):
         return False
+    if isinstance(a, (bool, np.bool_)) or isinstance(b, (bool, np.bool_)):
+        return isinstance(a, (bool, np.bool_)) and isinstance(b, (bool, np.bool_)) and bool(a == b)
     if isinstance(a, (float, np.floating)) and isinstance(b, (float, np.floating)):
-        return bool(np.isclose(float(a), float(b), rtol=0.0, atol=1e-12))
+        return bool(np.isclose(float(a), float(b), rtol=0.0, atol=1e-9))
     return bool(a == b)
 
 
 _SHADOW_APPEND_COMPARE_COLS: Final[tuple[str, ...]] = (
     "cutoff_mode",
-    "pred_value",
-    "model_artifact_sha256",
+    "forecast_valid_time_utc",
     "cutoff_utc",
+    "shadow_forecast_issued_utc",
+    "pred_value",
+    "pred_raw_unclamped",
+    "wind_clamped",
+    "extrema_method",
+    "is_official_agency",
+    "provenance_class",
+    "station_regime",
+    "model_artifact_sha256",
+    "routed_model",
+    "n_models_used",
+    "n_hist_unique_days",
     "models_used_csv",
+    "effective_avail_utc",
+    "max_input_effective_avail_utc",
+    "upstream_last_modified_utc",
+    "wall_clock_first_seen_utc",
+    "availability_tier",
     "snapshot_id",
+    "domain_note",
 )
 
 
@@ -1335,8 +1667,7 @@ def append_shadow_forecasts_v2(
     Enforces exact 6-tuple `SHADOW_FORECASTS_V2_PK` uniqueness:
     - If an incoming PK does not exist: appends it.
     - If an incoming PK already exists:
-      - If `(cutoff_mode, pred_value, model_artifact_sha256, cutoff_utc, models_used_csv, snapshot_id)`
-        are 100% identical -> idempotent no-op (preserving original `shadow_forecast_issued_utc`!).
+      - If every non-key field matches (absolute float tolerance 1e-9), the append is an idempotent no-op.
       - Otherwise (e.g., `retroactive_catchup_audit` colliding with `prospective_strict`, or differing
         prediction/hash/channel) -> **raises `SnapshotImmutabilityError`**, leaving existing file intact!
     """

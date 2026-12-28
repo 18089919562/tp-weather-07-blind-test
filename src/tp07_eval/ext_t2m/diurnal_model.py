@@ -21,13 +21,13 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
 
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from tp07.common.checksums import parse_sha256sums, sha256_bytes, sha256_file
+from tp07.common.checksums import sha256_bytes, sha256_file
 from tp07.common.constants import (
     D8_OWN_HISTORY_21,
     D8_RAW_SPATIAL_3,
@@ -49,11 +49,15 @@ from tp07.eval.anti_leakage import (
 from tp07.models.cold_head import (
     DEFAULT_COLD_LGB_PARAMS,
     DEFAULT_SEEDS,
+    _artifact_path,
+    _directory_store,
+    _load_head_boosters,
     _mask_aux_columns_inplace,
     compute_cell_weights,
     make_cell_mae_feval,
     make_station_group_folds,
 )
+from tp07.models.dual_head import _check_head_manifest, _load_model_manifest
 from tp07.models.features import (
     BLOCK_A_FEATURES,
     HIST_ONLY_FEATURES,
@@ -91,6 +95,10 @@ from tp07_eval.ext_t2m.diurnal_lapse import (
     DiurnalAdaptiveLapseConfig,
     DiurnalAdaptiveLapsePrior,
 )
+
+if TYPE_CHECKING:
+    from path_clite_v2.artifact_store import FrozenArtifactStore
+
 
 class CheckpointPauseError(RuntimeError):
     """Raised cleanly when a resumable training stage hits `max_wall_sec` after checkpointing progress."""
@@ -769,7 +777,7 @@ class ExtColdStartHead:
         for s_pos, seed in enumerate(self.seeds):
             seed_ckpt = ckpt / f"cold_refit_s{seed}.txt" if ckpt is not None else None
             if seed_ckpt is not None and seed_ckpt.is_file():
-                b_full = lgb.Booster(model_file=str(seed_ckpt))
+                b_full = _directory_store(seed_ckpt.parent).load_booster(seed_ckpt.name, num_threads=self.num_threads)
                 assert_ext_features_clean(b_full.feature_name(), head="cold")
                 boosters[seed] = [b_full]
                 if n >= 50_000:
@@ -932,8 +940,18 @@ class ExtColdStartHead:
         verify_sha256: bool = True,
         num_threads: int | None = None,
     ) -> ExtColdStartHead:
-        out = Path(outdir)
-        meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+        return cls.load_from_store(_directory_store(outdir), verify_sha256=verify_sha256, num_threads=num_threads)
+
+    @classmethod
+    def load_from_store(
+        cls,
+        store: FrozenArtifactStore,
+        prefix: str = "",
+        *,
+        verify_sha256: bool = True,
+        num_threads: int | None = 2,
+    ) -> ExtColdStartHead:
+        meta = store.read_verified_json(_artifact_path(prefix, "meta.json"))
         obj = cls(
             seeds=meta["seeds"],
             n_folds=int(meta["n_folds"]),
@@ -950,25 +968,12 @@ class ExtColdStartHead:
         obj.feature_names_ = [str(c) for c in meta["feature_names"]]
         assert_ext_features_clean(obj.feature_names_, head="cold")
         if obj.feature_names_ != list(EXT_COLD_FEATURE_NAMES):
-            raise ValueError(f"Unexpected ExtColdStartHead feature_names length {len(obj.feature_names_)}")
+            raise ValueError("Unexpected ExtColdStartHead feature names or order")
 
-        boosters: dict[int, list[lgb.Booster]] = {}
-        for seed in obj.seeds:
-            b_list: list[lgb.Booster] = []
-            for entry in meta["booster_files"][str(seed)]:
-                fpath = out / entry["file"]
-                if verify_sha256:
-                    actual = sha256_file(fpath)
-                    if actual != entry["sha256"]:
-                        raise ValueError(f"SHA-256 mismatch for {fpath}: {actual} != {entry['sha256']}")
-                booster = lgb.Booster(model_file=str(fpath))
-                assert_ext_features_clean(booster.feature_name(), head="cold")
-                if booster.feature_name() != obj.feature_names_:
-                    raise ValueError(f"Booster feature_name mismatch in {fpath}")
-                b_list.append(booster)
-            boosters[seed] = b_list
-
-        obj.boosters_ = boosters
+        obj.boosters_ = _load_head_boosters(
+            store, prefix, meta, head="cold", seeds=obj.seeds, feature_names=obj.feature_names_,
+            check_features=assert_ext_features_clean, verify_sha256=verify_sha256, num_threads=obj.num_threads,
+        )
         obj.fit_metadata_ = dict(meta.get("fit_metadata", {}))
         obj.is_fitted_ = True
         return obj
@@ -1172,7 +1177,7 @@ class ExtHistoryResidualHead:
             seed_ckpt = ckpt / f"hist_refit_s{seed}.txt" if ckpt is not None else None
             rate_ckpt = ckpt / f"hist_refit_s{seed}_rates.json" if ckpt is not None else None
             if seed_ckpt is not None and seed_ckpt.is_file() and rate_ckpt is not None and rate_ckpt.is_file():
-                b_full = lgb.Booster(model_file=str(seed_ckpt))
+                b_full = _directory_store(seed_ckpt.parent).load_booster(seed_ckpt.name, num_threads=self.num_threads)
                 assert_ext_features_clean(b_full.feature_name(), head="hist")
                 boosters[seed] = [b_full]
                 season_rate_logs.append(json.loads(rate_ckpt.read_text(encoding="utf-8")))
@@ -1335,8 +1340,18 @@ class ExtHistoryResidualHead:
         verify_sha256: bool = True,
         num_threads: int | None = None,
     ) -> ExtHistoryResidualHead:
-        out = Path(outdir)
-        meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+        return cls.load_from_store(_directory_store(outdir), verify_sha256=verify_sha256, num_threads=num_threads)
+
+    @classmethod
+    def load_from_store(
+        cls,
+        store: FrozenArtifactStore,
+        prefix: str = "",
+        *,
+        verify_sha256: bool = True,
+        num_threads: int | None = 2,
+    ) -> ExtHistoryResidualHead:
+        meta = store.read_verified_json(_artifact_path(prefix, "meta.json"))
         obj = cls(
             seeds=meta["seeds"],
             n_folds=int(meta["n_folds"]),
@@ -1352,25 +1367,12 @@ class ExtHistoryResidualHead:
         obj.feature_names_ = [str(c) for c in meta["feature_names"]]
         assert_ext_features_clean(obj.feature_names_, head="hist")
         if obj.feature_names_ != list(EXT_HIST_FEATURE_NAMES):
-            raise ValueError(f"Unexpected ExtHistoryResidualHead feature_names length {len(obj.feature_names_)}")
+            raise ValueError("Unexpected ExtHistoryResidualHead feature names or order")
 
-        boosters: dict[int, list[lgb.Booster]] = {}
-        for seed in obj.seeds:
-            b_list: list[lgb.Booster] = []
-            for entry in meta["booster_files"][str(seed)]:
-                fpath = out / entry["file"]
-                if verify_sha256:
-                    actual = sha256_file(fpath)
-                    if actual != entry["sha256"]:
-                        raise ValueError(f"SHA-256 mismatch for {fpath}: {actual} != {entry['sha256']}")
-                booster = lgb.Booster(model_file=str(fpath))
-                assert_ext_features_clean(booster.feature_name(), head="hist")
-                if booster.feature_name() != obj.feature_names_:
-                    raise ValueError(f"Booster feature_name mismatch in {fpath}")
-                b_list.append(booster)
-            boosters[seed] = b_list
-
-        obj.boosters_ = boosters
+        obj.boosters_ = _load_head_boosters(
+            store, prefix, meta, head="hist", seeds=obj.seeds, feature_names=obj.feature_names_,
+            check_features=assert_ext_features_clean, verify_sha256=verify_sha256, num_threads=obj.num_threads,
+        )
         obj.fit_metadata_ = dict(meta.get("fit_metadata", {}))
         obj.is_fitted_ = True
         return obj
@@ -1839,39 +1841,34 @@ class TP07ExtT2mModel:
         verify_sha256: bool = True,
         num_threads: int | None = None,
     ) -> TP07ExtT2mModel:
-        out = Path(outdir)
-        manifest_path = out / "manifest.json"
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"Missing TP07ExtT2mModel manifest at {manifest_path}")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return cls.load_from_store(_directory_store(outdir), verify_sha256=verify_sha256, num_threads=num_threads)
 
-        if verify_sha256:
-            sums_path = out / "SHA256SUMS"
-            if sums_path.is_file():
-                for expected_sha, rel in parse_sha256sums(sums_path):
-                    fpath = out / rel
-                    if not fpath.is_file():
-                        raise FileNotFoundError(f"Missing file listed in SHA256SUMS: {fpath}")
-                    actual = sha256_file(fpath)
-                    if actual != expected_sha:
-                        raise ValueError(f"SHA-256 mismatch for {rel}: {actual} != {expected_sha}")
-            for rel, expected_sha in sorted(manifest["file_sha256"].items()):
-                fpath = out / rel
-                actual = sha256_file(fpath)
-                if actual != expected_sha:
-                    raise ValueError(f"Manifest SHA-256 mismatch for {rel}: {actual} != {expected_sha}")
-            digest_lines = "\n".join(f"{h}  {rel}" for rel, h in sorted(manifest["file_sha256"].items())) + "\n"
-            if sha256_bytes(digest_lines.encode("utf-8")) != manifest["bundle_sha256"]:
-                raise ValueError("Bundle SHA-256 digest verification failed!")
-
+    @classmethod
+    def load_from_store(
+        cls,
+        store: FrozenArtifactStore,
+        prefix: str = "",
+        *,
+        verify_sha256: bool = True,
+        num_threads: int | None = 2,
+    ) -> TP07ExtT2mModel:
+        manifest = _load_model_manifest(store, prefix, verify_sha256=verify_sha256)
         cfg = manifest["config"]
         if not bool(cfg.get("separate_valid_hours", False)):
             raise ValueError("Refusing to load TP07ExtT2mModel with separate_valid_hours != True")
 
-        prior = DiurnalAdaptiveLapsePrior.load(out / "prior" / DEFAULT_DIURNAL_PRIOR_FILENAME)
+        prior_path = _artifact_path(prefix, f"prior/{DEFAULT_DIURNAL_PRIOR_FILENAME}")
+        prior = DiurnalAdaptiveLapsePrior.from_dict(store.read_verified_json(prior_path))
+        prior.artifact_sha256_ = store.read_verified_sha256(prior_path)
         thr = int(num_threads if num_threads is not None else cfg["num_threads"])
-        cold_head = ExtColdStartHead.load(out / "cold_head", verify_sha256=verify_sha256, num_threads=thr)
-        hist_head = ExtHistoryResidualHead.load(out / "hist_head", verify_sha256=verify_sha256, num_threads=thr)
+        cold_head = ExtColdStartHead.load_from_store(
+            store, _artifact_path(prefix, "cold_head"), verify_sha256=verify_sha256, num_threads=thr
+        )
+        hist_head = ExtHistoryResidualHead.load_from_store(
+            store, _artifact_path(prefix, "hist_head"), verify_sha256=verify_sha256, num_threads=thr
+        )
+        _check_head_manifest(manifest, "cold", cold_head.seeds, cold_head.feature_names_)
+        _check_head_manifest(manifest, "hist", hist_head.seeds, hist_head.feature_names_)
 
         obj = cls(
             seeds=cfg["seeds"],

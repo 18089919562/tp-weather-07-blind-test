@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "models"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "path_clite_v22_model_registry_v1"
+    },
+    "models": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model_tag",
+          "adapter_id",
+          "enabled",
+          "artifact_id",
+          "bundle_sha256",
+          "target_vars",
+          "init_hours",
+          "leads_hours",
+          "provenance_class",
+          "domain_note",
+          "is_official_agency",
+          "history_policy",
+          "feature_policy"
+        ],
+        "properties": {
+          "model_tag": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,95}$"
+          },
+          "adapter_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "artifact_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bundle_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "target_vars": {
+            "type": "array",
+            "uniqueItems": true,
+            "minItems": 1,
+            "items": {
+              "enum": [
+                "t2m_c",
+                "wind10m_ms",
+                "tmax_24h_c",
+                "tmin_24h_c"
+              ]
+            }
+          },
+          "init_hours": {
+            "type": "array",
+            "uniqueItems": true,
+            "minItems": 1,
+            "items": {
+              "enum": [
+                0,
+                12
+              ]
+            }
+          },
+          "leads_hours": {
+            "type": "array",
+            "uniqueItems": true,
+            "minItems": 1,
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32767
+            }
+          },
+          "provenance_class": {
+            "type": "string",
+            "minLength": 1
+          },
+          "domain_note": {
+            "type": "string",
+            "minLength": 1
+          },
+          "is_official_agency": {
+            "type": "boolean"
+          },
+          "history_policy": {
+            "type": "string",
+            "minLength": 1
+          },
+          "feature_policy": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

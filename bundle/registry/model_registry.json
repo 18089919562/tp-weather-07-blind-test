@@ -1,0 +1,1258 @@
+{
+  "schema_version": "path_clite_v22_model_registry_v1",
+  "models": [
+    {
+      "model_tag": "tp07_round1",
+      "adapter_id": "tp07_dual_head",
+      "enabled": true,
+      "artifact_id": "tp07_round1_frozen",
+      "bundle_sha256": "7f3f9c386c66f56cc60226dc271fac962401ec8f01e7ecc00e664348d377e2ac",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp07_frozen_dual_head",
+      "domain_note": "in_domain_00z_and_extrapolated_live",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "tp07_round1_v11"
+    },
+    {
+      "model_tag": "tp07_ext_t2m",
+      "adapter_id": "tp07_ext_t2m",
+      "enabled": true,
+      "artifact_id": "tp07_ext_t2m",
+      "bundle_sha256": "25c099b356d856671b4a298084a7dcdc25b694d6cdc64264322bdb312181df82",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp07_ext_t2m_diurnal_dual_head",
+      "domain_note": "diurnal_ext_t2m_00z_12z",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "tp07_ext_t2m_diurnal"
+    },
+    {
+      "model_tag": "fair_cal_aifs",
+      "adapter_id": "fair_cal_single",
+      "enabled": true,
+      "artifact_id": "tp07_round1_prior",
+      "bundle_sha256": "0114ee514cb7d561149615243967bb94e81304307db6d9b6e2a6dc73e9b0c89d",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_single_model_t3a",
+      "domain_note": "separate_valid_hours_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_prior_single"
+    },
+    {
+      "model_tag": "fair_cal_ifs",
+      "adapter_id": "fair_cal_single",
+      "enabled": true,
+      "artifact_id": "tp07_round1_prior",
+      "bundle_sha256": "0114ee514cb7d561149615243967bb94e81304307db6d9b6e2a6dc73e9b0c89d",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_single_model_t3a",
+      "domain_note": "separate_valid_hours_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_prior_single"
+    },
+    {
+      "model_tag": "fair_cal_gfs",
+      "adapter_id": "fair_cal_single",
+      "enabled": true,
+      "artifact_id": "tp07_round1_prior",
+      "bundle_sha256": "0114ee514cb7d561149615243967bb94e81304307db6d9b6e2a6dc73e9b0c89d",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_single_model_t3a",
+      "domain_note": "separate_valid_hours_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_prior_single"
+    },
+    {
+      "model_tag": "fair_cal_eqw_big3",
+      "adapter_id": "fair_cal_single",
+      "enabled": true,
+      "artifact_id": "tp07_round1_prior",
+      "bundle_sha256": "0114ee514cb7d561149615243967bb94e81304307db6d9b6e2a6dc73e9b0c89d",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_zero_ml_bridge_t4a",
+      "domain_note": "separate_valid_hours_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_prior_single"
+    },
+    {
+      "model_tag": "fair_cal_diurnal_aifs",
+      "adapter_id": "fair_cal_diurnal",
+      "enabled": true,
+      "artifact_id": "tp07_diurnal_prior",
+      "bundle_sha256": "f7a2dd46b4b73e0f08a828e60ada65ba43d20507864c8cfe6a5f15299acb70f2",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_diurnal_single_model_t3a",
+      "domain_note": "diurnal_prior_separate_vh_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_diurnal_prior"
+    },
+    {
+      "model_tag": "fair_cal_diurnal_ifs",
+      "adapter_id": "fair_cal_diurnal",
+      "enabled": true,
+      "artifact_id": "tp07_diurnal_prior",
+      "bundle_sha256": "f7a2dd46b4b73e0f08a828e60ada65ba43d20507864c8cfe6a5f15299acb70f2",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_diurnal_single_model_t3a",
+      "domain_note": "diurnal_prior_separate_vh_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_diurnal_prior"
+    },
+    {
+      "model_tag": "fair_cal_diurnal_gfs",
+      "adapter_id": "fair_cal_diurnal",
+      "enabled": true,
+      "artifact_id": "tp07_diurnal_prior",
+      "bundle_sha256": "f7a2dd46b4b73e0f08a828e60ada65ba43d20507864c8cfe6a5f15299acb70f2",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_diurnal_single_model_t3a",
+      "domain_note": "diurnal_prior_separate_vh_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_diurnal_prior"
+    },
+    {
+      "model_tag": "fair_cal_diurnal_eqw_big3",
+      "adapter_id": "fair_cal_diurnal",
+      "enabled": true,
+      "artifact_id": "tp07_diurnal_prior",
+      "bundle_sha256": "f7a2dd46b4b73e0f08a828e60ada65ba43d20507864c8cfe6a5f15299acb70f2",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "fair_cal_diurnal_zero_ml_bridge_t4a",
+      "domain_note": "diurnal_prior_separate_vh_ewma21d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_lag14_sep_vh",
+      "feature_policy": "fair_cal_diurnal_prior"
+    },
+    {
+      "model_tag": "adapt_lapse",
+      "adapter_id": "legacy_adapt_lapse",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "cf89bdf30e6741e1f43a99a8692dfdc53b6e396f4ade5ed7c76846d218c28022",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "physics_adaptive_lapse_prior",
+      "domain_note": "zero_history_physics_prior",
+      "is_official_agency": false,
+      "history_policy": "zero_history",
+      "feature_policy": "adapt_lapse_d6_terrain"
+    },
+    {
+      "model_tag": "fixed_cal",
+      "adapter_id": "legacy_fixed_cal",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "a7ae50c90002533114c6a53ee5fc6bb503f490ad85065253eea39c674fcc78bf",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "legacy_fixed_cal_120d",
+      "domain_note": "separate_valid_hours_120d_lag14d",
+      "is_official_agency": false,
+      "history_policy": "v21_120d_lag14_sep_vh",
+      "feature_policy": "fixed_lapse_5c_km"
+    },
+    {
+      "model_tag": "tp06_d100",
+      "adapter_id": "tp06_d100",
+      "enabled": true,
+      "artifact_id": "tp06_d100",
+      "bundle_sha256": "4083286b1034e537a3b925aaddaff26db39fad933ea837be720ac1aa065cc6e0",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp06_frozen_lgbm_existing_only",
+      "domain_note": "existing_only_00z_legacy_comparator",
+      "is_official_agency": false,
+      "history_policy": "v21_existing_only_lag14",
+      "feature_policy": "tp06_d100_legacy"
+    },
+    {
+      "model_tag": "v04_legacy",
+      "adapter_id": "v04_legacy",
+      "enabled": true,
+      "artifact_id": "v04_legacy",
+      "bundle_sha256": "4efbf9604865f3a4accf7bc7bbc012807f679dcb8f3ad1916c45c5be9c2faf68",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp04_frozen_neural_solar_fixed",
+      "domain_note": "fixed_non_00z_solar_hour_angle",
+      "is_official_agency": false,
+      "history_policy": "zero_history",
+      "feature_policy": "v04_horizon_solar_fixed"
+    },
+    {
+      "model_tag": "eqw_big3_wind",
+      "adapter_id": "zero_ml_wind_consensus",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "58649e6a7574ad31e639342b4f8088c4a4dc86eaaec1c52c5fd17a11af3418ec",
+      "target_vars": [
+        "wind10m_ms"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "zero_ml_wind_consensus",
+      "domain_note": "zero_ml_big3_wind_consensus",
+      "is_official_agency": false,
+      "history_policy": "zero_history",
+      "feature_policy": "raw_big3_wind_mean"
+    },
+    {
+      "model_tag": "raw_ecmwf_aifs_single",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "87df5ab2873eb6de8b0d662e0fd6cfe42e1b4055038750a6e5599fe418b7a6a4",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_raw_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "raw_ecmwf_ifs_hres",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "9783167795ae744a9d80479cc78cb6fb5cfabdf9fdf4a818e0e2237703967b22",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_raw_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "raw_noaa_gfs",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "14b4f09c14e9f7865bbc2e147fcda60d614b796ecd5cf1ab95c5042879749c7c",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_raw_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "raw_noaa_aigfs",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "d009a9eb19f9fc46e91cfd31f8c849926edcb87b9ec29c64bc6028a26fe8819c",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_raw_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "raw_noaa_gefs_avg",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "40b7af530bd1b28e46e635cbf117fddaf972a58f6b9bbf2fc5b9653e244d477c",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_raw_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "raw_dwd_icon_global",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "cc15efa42e9ffee1d467cc11e3eb20302b12201080f037ebdfb8d8c5c5dd6c32",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_raw_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "raw_cma_grapes_global",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "75f19f04480a95055bbf866303380e5feb186e9f0f3aa01110904f5c0d006a3f",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_raw_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "dwd_mosmix",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "d6683ab5097289e5aefc209b4d4a901e4934af75ea7c35c3b7153f29dd075b6b",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_station_mos",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "naefs_bc_mean",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "d06294143442d9495243a7324e23a16725af54c33394cd2af0f586c1fdafdc1c",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_gridded_bc_ensemble",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "naefs_bc_p50",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "4751dd599a1a41d532abea95b39e5221ea3a3994bb30e1b90efb1e9b35ebf689",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_gridded_bc_ensemble",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "ecmwf_ifs_0p1",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "1001e66bb7c0c02bc1b571f522d330314edb34adf2fb10adce07797dcc2c4235",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_highres_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "ecmwf_ifs_0p1_ens_mean",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "89af3c7bc69b5adac31a7a9c7d9df2b98356b1521cac00ee1e4c5f08fb7f8f85",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_highres_nwp",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "ecmwf_aifs_ens_mean",
+      "adapter_id": "official_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "588f4656f7a710db31985c617ecc7a1b5c2e386a884b7900aa1110482e235da0",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "official_ai_ensemble",
+      "domain_note": "official_direct",
+      "is_official_agency": true,
+      "history_policy": "none",
+      "feature_policy": "direct_passthrough"
+    },
+    {
+      "model_tag": "ref_class4_open_meteo_ecmwf_ifs025",
+      "adapter_id": "class4_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "08ff61d034b2a649a02df3f8350520eb61700a52a04ded9fa1e772cb53721680",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "class4_third_party_dem_ref",
+      "domain_note": "segregated_class4_third_party_dem",
+      "is_official_agency": false,
+      "history_policy": "none",
+      "feature_policy": "segregated_class4_passthrough"
+    },
+    {
+      "model_tag": "ref_class4_open_meteo_ecmwf_aifs025_single",
+      "adapter_id": "class4_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "73aabfd90787d4a0b8deb9b433899076e52676a41dd9c9445acbb742e770daa4",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "class4_third_party_dem_ref",
+      "domain_note": "segregated_class4_third_party_dem",
+      "is_official_agency": false,
+      "history_policy": "none",
+      "feature_policy": "segregated_class4_passthrough"
+    },
+    {
+      "model_tag": "ref_class4_open_meteo_gfs_global",
+      "adapter_id": "class4_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "3abc6fc1070600a7d7008507bca13b4c864b97ffd6248fabc4d28d62c3b8e7a1",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "class4_third_party_dem_ref",
+      "domain_note": "segregated_class4_third_party_dem",
+      "is_official_agency": false,
+      "history_policy": "none",
+      "feature_policy": "segregated_class4_passthrough"
+    },
+    {
+      "model_tag": "ref_class4_open_meteo_ecmwf_ifs",
+      "adapter_id": "class4_passthrough",
+      "enabled": true,
+      "artifact_id": null,
+      "bundle_sha256": "5da5d511874b21c210695d6d42fb8077622bd34030767f4d0eadfafd95246bf4",
+      "target_vars": [
+        "t2m_c",
+        "wind10m_ms",
+        "tmax_24h_c",
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6,
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "class4_third_party_dem_ref",
+      "domain_note": "segregated_class4_third_party_dem",
+      "is_official_agency": false,
+      "history_policy": "none",
+      "feature_policy": "segregated_class4_passthrough"
+    },
+    {
+      "model_tag": "tp08_t2m_core_00z_24_72",
+      "adapter_id": "tp08_t2m_dual_head",
+      "enabled": true,
+      "artifact_id": "tp08_t2m_core_00z_24_72",
+      "bundle_sha256": "4a51ac89e90def778aa95189ccebfed764ea7636e365b0b7ed5c2f652e69025f",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0
+      ],
+      "leads_hours": [
+        24,
+        48,
+        72
+      ],
+      "provenance_class": "tp08_frozen_t2m_dual_head",
+      "domain_note": "core_00z_24_48_72_lag0_obs3h",
+      "is_official_agency": false,
+      "history_policy": "causal_lag0_obs3h_ns",
+      "feature_policy": "tp08_t2m_clean40_d5d7_nan_degraded"
+    },
+    {
+      "model_tag": "tp08_t2m_ext_12_168",
+      "adapter_id": "tp08_t2m_dual_head",
+      "enabled": true,
+      "artifact_id": "tp08_t2m_ext_12_168",
+      "bundle_sha256": "51794acf9fbf642de57163d6d2719eabe082f0c67d7e848d77bf7943b5e4aa1e",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp08_frozen_t2m_diurnal_dual_head",
+      "domain_note": "ext_00z_12z_12_168_lag0_obs3h",
+      "is_official_agency": false,
+      "history_policy": "causal_lag0_obs3h_ns",
+      "feature_policy": "tp08_t2m_clean40_diurnal_d5d7_nan_degraded"
+    },
+    {
+      "model_tag": "tp08_t2m_app_6_18_g1",
+      "adapter_id": "tp08_t2m_dual_head",
+      "enabled": true,
+      "artifact_id": "tp08_t2m_app_6_18_g1",
+      "bundle_sha256": "ed61a18480e9b47ef938734c36c083816bda9d210417928681b5b8e70ea426d9",
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6
+      ],
+      "provenance_class": "tp08_frozen_t2m_appendix_g1",
+      "domain_note": "app_6_18_valid06_18_g1_lag0_obs3h",
+      "is_official_agency": false,
+      "history_policy": "causal_lag0_obs3h_ns",
+      "feature_policy": "tp08_t2m_clean40_diurnal_g1_d5d7_nan_degraded"
+    },
+    {
+      "model_tag": "tp08_tmax_official",
+      "adapter_id": "tp08_extrema_official",
+      "enabled": true,
+      "artifact_id": "tp08_tmax_official",
+      "bundle_sha256": "cf688554a79f40b1153893a18f9020fd080b9032905a04a615801bac184ad76f",
+      "target_vars": [
+        "tmax_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        24,
+        36,
+        48,
+        60,
+        72,
+        84
+      ],
+      "provenance_class": "tp08_frozen_extrema_official",
+      "domain_note": "tmax_official_utc_day_causal_lag0",
+      "is_official_agency": false,
+      "history_policy": "causal_lag0_obs3h_ns",
+      "feature_policy": "tp08_extrema_option_a_utc_day_joint_projected"
+    },
+    {
+      "model_tag": "tp08_tmin_official",
+      "adapter_id": "tp08_extrema_official",
+      "enabled": true,
+      "artifact_id": "tp08_tmin_official",
+      "bundle_sha256": "8add07ada214ec95c6accd84acdf9901a93ebaeb1a8769cd08adb7ecbd5923a0",
+      "target_vars": [
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        24,
+        36,
+        48,
+        60,
+        72,
+        84
+      ],
+      "provenance_class": "tp08_frozen_extrema_official",
+      "domain_note": "tmin_official_utc_day_causal_lag0",
+      "is_official_agency": false,
+      "history_policy": "causal_lag0_obs3h_ns",
+      "feature_policy": "tp08_extrema_option_a_utc_day_joint_projected"
+    },
+    {
+      "model_tag": "tp08_wind10m",
+      "adapter_id": "tp08_wind10m",
+      "enabled": true,
+      "artifact_id": "tp08_wind10m",
+      "bundle_sha256": "f5b19cbfbdedf05565726f21b9e50f193452cdcf6f7fd89c6ffa3c86d6ebca12",
+      "target_vars": [
+        "wind10m_ms"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp08_frozen_wind10m",
+      "domain_note": "wind10m_causal_lag0_obs3h",
+      "is_official_agency": false,
+      "history_policy": "causal_lag0_obs3h_ns",
+      "feature_policy": "tp08_wind10m_vector_piecewise_g1"
+    },
+    {
+      "model_tag": "tp085_t2m_core",
+      "adapter_id": "tp085_reserved",
+      "enabled": false,
+      "artifact_id": null,
+      "bundle_sha256": null,
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0
+      ],
+      "leads_hours": [
+        24,
+        48,
+        72
+      ],
+      "provenance_class": "tp085_reserved",
+      "domain_note": "reserved_disabled_unreleased",
+      "is_official_agency": false,
+      "history_policy": "reserved_disabled",
+      "feature_policy": "reserved_disabled"
+    },
+    {
+      "model_tag": "tp085_t2m_ext",
+      "adapter_id": "tp085_reserved",
+      "enabled": false,
+      "artifact_id": null,
+      "bundle_sha256": null,
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp085_reserved",
+      "domain_note": "reserved_disabled_unreleased",
+      "is_official_agency": false,
+      "history_policy": "reserved_disabled",
+      "feature_policy": "reserved_disabled"
+    },
+    {
+      "model_tag": "tp085_t2m_app",
+      "adapter_id": "tp085_reserved",
+      "enabled": false,
+      "artifact_id": null,
+      "bundle_sha256": null,
+      "target_vars": [
+        "t2m_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        6
+      ],
+      "provenance_class": "tp085_reserved",
+      "domain_note": "reserved_disabled_unreleased",
+      "is_official_agency": false,
+      "history_policy": "reserved_disabled",
+      "feature_policy": "reserved_disabled"
+    },
+    {
+      "model_tag": "tp085_tmax_official",
+      "adapter_id": "tp085_reserved",
+      "enabled": false,
+      "artifact_id": null,
+      "bundle_sha256": null,
+      "target_vars": [
+        "tmax_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        24,
+        36,
+        48,
+        60,
+        72,
+        84
+      ],
+      "provenance_class": "tp085_reserved",
+      "domain_note": "reserved_disabled_unreleased",
+      "is_official_agency": false,
+      "history_policy": "reserved_disabled",
+      "feature_policy": "reserved_disabled"
+    },
+    {
+      "model_tag": "tp085_tmin_official",
+      "adapter_id": "tp085_reserved",
+      "enabled": false,
+      "artifact_id": null,
+      "bundle_sha256": null,
+      "target_vars": [
+        "tmin_24h_c"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        24,
+        36,
+        48,
+        60,
+        72,
+        84
+      ],
+      "provenance_class": "tp085_reserved",
+      "domain_note": "reserved_disabled_unreleased",
+      "is_official_agency": false,
+      "history_policy": "reserved_disabled",
+      "feature_policy": "reserved_disabled"
+    },
+    {
+      "model_tag": "tp085_wind10m",
+      "adapter_id": "tp085_reserved",
+      "enabled": false,
+      "artifact_id": null,
+      "bundle_sha256": null,
+      "target_vars": [
+        "wind10m_ms"
+      ],
+      "init_hours": [
+        0,
+        12
+      ],
+      "leads_hours": [
+        12,
+        24,
+        48,
+        72,
+        120,
+        168
+      ],
+      "provenance_class": "tp085_reserved",
+      "domain_note": "reserved_disabled_unreleased",
+      "is_official_agency": false,
+      "history_policy": "reserved_disabled",
+      "feature_policy": "reserved_disabled"
+    }
+  ]
+}

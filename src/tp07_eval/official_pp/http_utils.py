@@ -533,6 +533,73 @@ def bilinear_sample_regular_ll(
     return out
 
 
+def grib_step_metadata(gid: int) -> dict[str, Any]:
+    """ecCodes reports computed steps in stepUnits, independent of the wire unit."""
+    def read(key: str) -> Any:
+        try:
+            return eccodes.codes_get(gid, key)
+        except (eccodes.CodesInternalError, KeyError, ValueError):
+            return None
+
+    return {key: read(key) for key in (
+        "startStep", "endStep", "stepRange", "stepUnits", "indicatorOfUnitOfTimeRange",
+        "shortName", "typeOfLevel", "level", "stepType", "typeOfStatisticalProcessing",
+        "discipline", "parameterCategory", "parameterNumber", "dataType", "perturbationNumber",
+    )}
+
+
+def matches_grib_field(meta: dict[str, Any], param: str) -> bool:
+    """Verify decoded field identity independently of byte ranges and index labels."""
+    if meta == {}:  # Legacy injected samplers have no metadata interface.
+        return True
+    name = meta.get("shortName")
+    if param in ("tmax", "tmin"):
+        code = tuple(meta.get(k) for k in ("discipline", "parameterCategory", "parameterNumber"))
+        if name != param and code != (0, 0, 4 if param == "tmax" else 5):
+            return False
+    elif name != param:
+        return False
+    if param == "sp":
+        return meta.get("typeOfLevel") == "surface"
+    maximum = param in ("tmax", "mx2t3", "mx2t6")
+    minimum = param in ("tmin", "mn2t3", "mn2t6")
+    if maximum or minimum:
+        if (meta.get("stepType"), meta.get("typeOfStatisticalProcessing")) != (
+            ("max", 2) if maximum else ("min", 3)
+        ):
+            return False
+    wind = param in ("10u", "10v", "10si")
+    if maximum or minimum or wind or param in ("2t", "2d", "2r"):
+        return meta.get("typeOfLevel") == "heightAboveGround" and meta.get("level") == (10 if wind else 2)
+    return True
+
+
+def grib_interval_hours(meta: dict[str, Any]) -> tuple[int, int] | None:
+    """Only accept unambiguous, integral hour boundaries. Never round a step."""
+    start, end = meta.get("startStep"), meta.get("endStep")
+    if not all(str(value).isascii() and str(value).isdigit() for value in (start, end)):
+        return None
+    if str(meta.get("stepRange")) != f"{start}-{end}":
+        return None
+    seconds = {"0": 60, "1": 3600, "2": 86400, "10": 10800, "11": 21600,
+               "12": 43200, "13": 1, "h": 3600, "m": 60, "s": 1}.get(str(meta.get("stepUnits")))
+    if not seconds:
+        return None
+    a, b = int(start) * seconds, int(end) * seconds
+    if b <= a or a % 3600 or b % 3600:
+        return None
+    return a // 3600, b // 3600
+
+
+def matches_extrema_interval(meta: dict[str, Any], lead: int, width: int) -> bool:
+    # Legacy injected samplers have no step interface. The real decoder always
+    # supplies all step keys, including None when ecCodes cannot read a key.
+    if not meta.keys() & {"startStep", "endStep", "stepRange", "step_range", "stepUnits",
+                         "indicatorOfUnitOfTimeRange"}:
+        return True
+    return grib_interval_hours(meta) == (lead - width, lead)
+
+
 def decode_regular_ll_grib2_message(
     msg_bytes: bytes,
     lats: np.ndarray,
@@ -553,10 +620,7 @@ def decode_regular_ll_grib2_message(
         dj = float(eccodes.codes_get(gid, "jDirectionIncrementInDegrees"))
         j_scans_pos = int(eccodes.codes_get(gid, "jScansPositively"))
         i_scans_neg = int(eccodes.codes_get(gid, "iScansNegatively"))
-        short_name = str(eccodes.codes_get(gid, "shortName"))
-        type_of_level = str(eccodes.codes_get(gid, "typeOfLevel"))
-        level = int(eccodes.codes_get(gid, "level"))
-        step_range = str(eccodes.codes_get(gid, "stepRange"))
+        steps = grib_step_metadata(gid)
         units = str(eccodes.codes_get(gid, "units"))
         n_missing = int(eccodes.codes_get(gid, "numberOfMissing"))
         miss_val = float(eccodes.codes_get(gid, "missingValue"))
@@ -588,10 +652,10 @@ def decode_regular_ll_grib2_message(
             "dj": dj,
             "j_scans_pos": j_scans_pos,
             "i_scans_neg": i_scans_neg,
-            "short_name": short_name,
-            "type_of_level": type_of_level,
-            "level": level,
-            "step_range": step_range,
+            "short_name": steps["shortName"],
+            "type_of_level": steps["typeOfLevel"],
+            **steps,
+            "step_range": steps["stepRange"],
             "units": units,
             "number_of_missing": n_missing,
         }

@@ -965,20 +965,15 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     crons = re.findall(r"-\s*cron:\s*['\"]([^'\"]+)['\"]", raw)
     cron_set = set(crons)
     assert len(crons) == len(cron_set), "Duplicate cron schedule entries detected"
-    seals = {"45 5,17 * * *": "seal-fast", "0 10,22 * * *": "seal-full"}
+    from path_clite_v2.cutoff import SCHEDULE_SLOTS
+
+    seals = {"45 5 * * *": "seal-fast", "45 17 * * *": "seal-fast",
+             "0 10 * * *": "seal-full", "0 22 * * *": "seal-full"}
+    assert cron_set == set(SCHEDULE_SLOTS)
     for mandated, action in seals.items():
-        assert mandated in cron_set, f"Missing mandated sealing cron {mandated!r}"
-        assert re.search(rf'"{re.escape(mandated)}"\)\s+ACTION="{action}"', raw)
+        assert SCHEDULE_SLOTS[mandated][0] == action
     concurrency = " ".join(raw.split("concurrency:", 1)[1].split("env:", 1)[0].split())
-    assert concurrency == (
-        "group: >- path-clite-v2-${{ "
-        "(github.event.schedule == '45 5,17 * * *' || github.event.schedule == '0 10,22 * * *' || "
-        "startsWith(github.event.inputs.action, 'seal-')) && 'seal' || "
-        "(github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'verify' && "
-        "'verify' || 'harvest') }} cancel-in-progress: false"
-    )
-    # Only the two seal schedules select a non-default role. All dispatch
-    # options other than seals and verify share the scheduled writers' lock.
+    assert concurrency == "group: path-clite-v2-${{ github.run_id }} cancel-in-progress: false"
     assert len(cron_set - seals.keys()) == 13
     options = raw.split("workflow_dispatch:", 1)[1].split("cycle_utc:", 1)[0]
     actions = set(re.findall(r"^\s*- ([a-z0-9-]+)$", options, re.MULTILINE))
@@ -988,7 +983,7 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
         "harvest-mosmix", "harvest-wave1", "harvest-pre-fast", "harvest-wave1b", "harvest-wave2",
         "harvest-wave3a", "harvest-wave3b", "harvest-wave4", "collect-obs",
     }
-    assert re.search(r'"35 22 \* \* \*"\|"35 10 \* \* \*"\)\s+ACTION="harvest-mosmix"', raw)
+    assert all(SCHEDULE_SLOTS[c][0] == "harvest-mosmix" for c in ("35 22 * * *", "35 10 * * *"))
     # Verify MOSMIX 35 minutes after each full seal and pre-cutoff waves.
     for aligned in (
         "35 22 * * *",
@@ -1027,9 +1022,8 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
         if m_val < 720 and m_val + 720 in cron_mins:
             assert not (255 < m_val <= 345 or 510 < m_val <= 600)
 
-    # Verify EVERY scheduled cron matches an explicit case "$CRON" branch
-    for c in cron_set:
-        assert f'"{c}"' in raw, f"Cron {c!r} missing from case \"$CRON\" dispatcher"
+    assert 'resolve-schedule --cron "$CRON" --created-at "$CREATED"' in raw
+    assert {slot[0] for slot in SCHEDULE_SLOTS.values()} <= actions
 
     # Verify MOSMIX bounded polling, unified pre-Fast 80m poll across all 4 Fast models, standalone wave1b/wave2 compatibility, wave4 80m poll, and CMA GRAPES
     assert "harvest-pre-fast" in raw
@@ -1041,7 +1035,7 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     assert pre_fast_m is not None, "Missing harvest-pre-fast case arm in workflow YAML"
     pre_fast_body = pre_fast_m.group(1)
     assert "--models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single" in pre_fast_body
-    assert "--poll-until-utc fast --max-poll-minutes 80 --poll-interval-s 90" in pre_fast_body
+    assert "--poll-until-utc fast --max-poll-minutes 100 --poll-interval-s 90" in pre_fast_body
     assert "--max-poll-minutes 45" not in pre_fast_body
     assert "--models noaa_gfs,noaa_gefs_avg,noaa_aigfs" in raw and "--max-poll-minutes 50" in raw
     wave4_body = raw.split("harvest-wave4)", 1)[1].split(";;", 1)[0]
@@ -1818,6 +1812,7 @@ def test_resolve_gh_executable_priority_and_fallbacks(tmp_path: Path, monkeypatc
 
 def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: Path) -> None:
     """Mocked deploy_repo_to_github: handles authenticated HTTP 403 fallback, full push+dispatch success, and rc==4 fail-fast guard."""
+    target = dict(owner="sandbox", repo_name="path-clite-mock", allow_create_repo=True, trigger_dispatch=True)
     staging = tmp_path / "staging_repo"
     staging.mkdir()
     (staging / "README.md").write_text("# synthetic test repo\n", encoding="utf-8")
@@ -1856,7 +1851,7 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
                 f"github.com\n  ✓ Logged in to github.com account 18089919562 (GH_TOKEN)\n  - Token: {token_hex(16)}\n",
                 "",
             )
-        if cmd[1:3] == ["api", "repos/18089919562/tp-weather-07-blind-test"]:
+        if cmd[1:3] == ["api", "repos/sandbox/path-clite-mock"]:
             return subprocess.CompletedProcess(
                 cmd, 1, '{"message":"Not Found","status":"404"}', "gh: Not Found (HTTP 404)\n"
             )
@@ -1872,7 +1867,7 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
     with patch("path_clite_v2.deploy_repo._resolve_gh_executable", return_value=resolved_gh), patch(
         "path_clite_v2.deploy_repo._build_gh_env", return_value=mock_env
     ), patch("path_clite_v2.deploy_repo._run_cmd", side_effect=_mock_403):
-        rep_403 = deploy_repo_to_github(staging, build_info, paths=resolve_paths(artifacts_dir=art_403))
+        rep_403 = deploy_repo_to_github(staging, build_info, **target, paths=resolve_paths(artifacts_dir=art_403))
 
     assert len(calls_403) == 3
     assert all(c[0] == resolved_gh for c, _ in calls_403)
@@ -1906,11 +1901,11 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[1:3] == ["auth", "status"]:
             return subprocess.CompletedProcess(cmd, 0, "✓ Logged in to github.com account 18089919562\n", "")
-        if cmd[1:3] == ["api", "repos/18089919562/tp-weather-07-blind-test"]:
+        if cmd[1:3] == ["api", "repos/sandbox/path-clite-mock"]:
             return subprocess.CompletedProcess(cmd, 1, '{"message":"Not Found"}', "gh: Not Found (HTTP 404)\n")
         if cmd[1:5] == ["api", "-X", "POST", "user/repos"]:
-            return subprocess.CompletedProcess(cmd, 0, '{"full_name":"18089919562/tp-weather-07-blind-test"}', "")
-        if cmd[1:3] == ["api", "repos/18089919562/tp-weather-07-blind-test/actions/workflows"]:
+            return subprocess.CompletedProcess(cmd, 0, '{"full_name":"sandbox/path-clite-mock"}', "")
+        if cmd[1:3] == ["api", "repos/sandbox/path-clite-mock/actions/workflows"]:
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -1930,7 +1925,7 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
             )
         if cmd[1:4] == ["api", "-X", "POST"] and cmd[4].endswith("/dispatches"):
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        if cmd[1:3] == ["api", "repos/18089919562/tp-weather-07-blind-test/actions/runs?per_page=5"]:
+        if cmd[1:3] == ["api", "repos/sandbox/path-clite-mock/actions/runs?per_page=5"]:
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -1939,7 +1934,7 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
                         "workflow_runs": [
                             {
                                 "id": 9001,
-                                "html_url": "https://github.com/18089919562/tp-weather-07-blind-test/actions/runs/9001",
+                                "html_url": "https://github.com/sandbox/path-clite-mock/actions/runs/9001",
                                 "status": "completed",
                                 "conclusion": "success",
                             }
@@ -1955,7 +1950,7 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
     ), patch("path_clite_v2.deploy_repo._run_cmd", side_effect=_mock_ok), patch(
         "path_clite_v2.deploy_repo.time.sleep", return_value=None
     ):
-        rep_ok = deploy_repo_to_github(staging, build_info, paths=resolve_paths(artifacts_dir=art_ok))
+        rep_ok = deploy_repo_to_github(staging, build_info, **target, paths=resolve_paths(artifacts_dir=art_ok))
 
     gh_calls_ok = [c for c, _ in calls_ok if c[0] != "git"]
     git_push_envs = [env for c, env in calls_ok if c[:2] == ["git", "push"]]
@@ -1994,9 +1989,9 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
         "path_clite_v2.deploy_repo._build_gh_env", return_value=mock_env
     ), patch("path_clite_v2.deploy_repo._run_cmd", side_effect=_mock_rc4):
         with pytest.raises(RuntimeError, match="unauthenticated|rc=4|gh auth login"):
-            deploy_repo_to_github(staging, build_info, paths=resolve_paths(artifacts_dir=art_rc4_fresh))
+            deploy_repo_to_github(staging, build_info, **target, paths=resolve_paths(artifacts_dir=art_rc4_fresh))
         with pytest.raises(RuntimeError, match="unauthenticated|rc=4|gh auth login"):
-            deploy_repo_to_github(staging, build_info, paths=resolve_paths(artifacts_dir=art_rc4_existing))
+            deploy_repo_to_github(staging, build_info, **target, paths=resolve_paths(artifacts_dir=art_rc4_existing))
 
     assert not (art_rc4_fresh / "path_clite_v2_deployment_report.json").exists()
     assert sentinel_path.read_bytes() == sentinel_bytes
@@ -2010,7 +2005,7 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
     ) -> subprocess.CompletedProcess[str]:
         if cmd[1:3] == ["auth", "status"]:
             return subprocess.CompletedProcess(cmd, 0, "✓ Logged in\n", "")
-        if cmd[1:3] == ["api", "repos/18089919562/tp-weather-07-blind-test"]:
+        if cmd[1:3] == ["api", "repos/sandbox/path-clite-mock"]:
             return subprocess.CompletedProcess(cmd, 1, '{"message":"Not Found"}', "gh: Not Found (HTTP 404)\n")
         return _mock_rc4(cmd, cwd=cwd, env=env, timeout=timeout)
 
@@ -2018,7 +2013,7 @@ def test_deploy_repo_to_github_mocked_auth_403_success_and_rc4_guard(tmp_path: P
         "path_clite_v2.deploy_repo._build_gh_env", return_value=mock_env
     ), patch("path_clite_v2.deploy_repo._run_cmd", side_effect=_mock_cr_rc4):
         with pytest.raises(RuntimeError, match="unauthenticated|rc=4|gh auth login"):
-            deploy_repo_to_github(staging, build_info, paths=resolve_paths(artifacts_dir=art_cr_rc4))
+            deploy_repo_to_github(staging, build_info, **target, paths=resolve_paths(artifacts_dir=art_cr_rc4))
     assert not (art_cr_rc4 / "path_clite_v2_deployment_report.json").exists()
 
 

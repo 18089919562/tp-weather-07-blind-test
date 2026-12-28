@@ -14,9 +14,10 @@ Enforces:
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence
 
 import lightgbm as lgb
 import numpy as np
@@ -38,6 +39,9 @@ from tp07.models.features import (
     get_feature_columns,
     normalize_blocks,
 )
+
+if TYPE_CHECKING:
+    from path_clite_v2.artifact_store import FrozenArtifactStore
 
 DEFAULT_SEEDS: tuple[int, ...] = (7001, 7002, 7003, 7004, 7005)
 
@@ -310,6 +314,102 @@ def _augment_cold_training_fold(
     w_cat = np.concatenate(parts_w, axis=0)
     w_cat /= float(np.mean(w_cat))
     return X_cat, y_cat, w_cat
+
+
+def _directory_store(outdir: Path | str) -> FrozenArtifactStore:
+    # path_clite_v2 imports the model classes during package initialization.
+    from path_clite_v2.artifact_store import FrozenArtifactStore
+
+    return FrozenArtifactStore.from_directory(outdir)
+
+
+def _artifact_path(prefix: str, rel: str) -> str:
+    # Preserve the original components for the store's path validation.
+    return f"{prefix}/{rel}" if prefix else rel
+
+
+def _load_head_boosters(
+    store: FrozenArtifactStore,
+    prefix: str,
+    meta: Mapping[str, Any],
+    *,
+    head: Literal["cold", "hist"],
+    seeds: tuple[int, ...],
+    feature_names: list[str],
+    check_features: Callable[..., object],
+    verify_sha256: bool,
+    num_threads: int,
+) -> dict[int, list[lgb.Booster]]:
+    """Load both TP07 variants in saved seed and fold order."""
+    files = meta["booster_files"]
+    if meta["head"] != head:
+        raise ValueError(f"Expected {head} head in {prefix}, got {meta['head']!r}")
+    if (
+        not seeds or len(set(seeds)) != len(seeds)
+        or meta["seeds"] != list(seeds)
+        or meta.get("fit_metadata", {}).get("seeds", list(seeds)) != list(seeds)
+        or set(files) != {str(seed) for seed in seeds}
+        or any(not entries for entries in files.values())
+    ):
+        raise ValueError(f"Inconsistent {head} booster seeds in {prefix}")
+
+    ensemble_mode = meta.get("ensemble_mode", "full_refit")
+    if ensemble_mode == "full_refit":
+        expected_folds = [0]
+    elif ensemble_mode == "fold_bagged":
+        n_folds = meta.get("n_folds")
+        if type(n_folds) is not int or n_folds < 2:
+            raise ValueError(f"Invalid n_folds={n_folds!r} for fold_bagged {head} head in {prefix}")
+        expected_folds = list(range(n_folds))
+    else:
+        raise ValueError(f"Unsupported ensemble_mode={ensemble_mode!r} in {prefix}")
+
+    for seed in seeds:
+        entries = files[str(seed)]
+        if not isinstance(entries, list) or len(entries) != len(expected_folds):
+            raise ValueError(f"Inconsistent {head} booster fold count for seed {seed} in {prefix}")
+        for fold_idx, entry in zip(expected_folds, entries, strict=True):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"Invalid {head} booster metadata for seed {seed} fold {fold_idx} in {prefix}")
+            fold_val = entry.get("fold")
+            if type(fold_val) is not int or fold_val != fold_idx:
+                raise ValueError(
+                    f"Inconsistent {head} booster fold index for seed {seed} in {prefix}: "
+                    f"expected {fold_idx}, got {fold_val!r}"
+                )
+            expected_fname = f"{head}_s{seed}_f{fold_idx}.txt"
+            if entry.get("file") != expected_fname:
+                raise ValueError(
+                    f"Canonical {head} booster filename mismatch for seed {seed} fold {fold_idx} in {prefix}: "
+                    f"expected {expected_fname!r}, got {entry.get('file')!r}"
+                )
+
+    if verify_sha256:
+        # v2.1 records the raw digest on each fold's booster_files entry.
+        hashes = {entry["file"]: entry["sha256"] for entries in files.values() for entry in entries}
+        if len(hashes) != sum(map(len, files.values())) or meta.get("booster_sha256", hashes) != hashes:
+            raise ValueError(f"Inconsistent {head} booster SHA-256 map in {prefix}")
+        store.verify_file_map(prefix, hashes)
+
+    boosters: dict[int, list[lgb.Booster]] = {}
+    fold_stride = 97 if head == "cold" else 101
+    for seed in seeds:
+        boosters[seed] = []
+        for fold_idx, entry in zip(expected_folds, files[str(seed)], strict=True):
+            path = _artifact_path(prefix, entry["file"])
+            booster = store.load_booster(path, num_threads=num_threads)
+            names = booster.feature_name()
+            check_features(names, head=head)
+            if names != feature_names:
+                raise ValueError(f"Loaded booster feature mismatch in {path}")
+            expected_seed = seed if ensemble_mode == "full_refit" else seed + fold_idx * fold_stride
+            seed_match = re.search(r"(?m)^\[seed:\s*(-?\d+)\]$", booster.model_to_string())
+            if seed_match is not None and int(seed_match.group(1)) != expected_seed:
+                raise ValueError(
+                    f"Embedded booster seed mismatch in {path}: expected {expected_seed}, got {seed_match.group(1)}"
+                )
+            boosters[seed].append(booster)
+    return boosters
 
 
 # ---------------------------------------------------------------------------
@@ -793,12 +893,18 @@ class ColdStartHead:
         num_threads: int | None = None,
     ) -> ColdStartHead:
         """Reload `ColdStartHead` from `outdir`, verifying SHA-256 and zero forbidden features."""
-        out = Path(outdir)
-        meta_path = out / "meta.json"
-        if not meta_path.is_file():
-            raise FileNotFoundError(f"Missing ColdStartHead meta.json at {meta_path}")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return cls.load_from_store(_directory_store(outdir), verify_sha256=verify_sha256, num_threads=num_threads)
 
+    @classmethod
+    def load_from_store(
+        cls,
+        store: FrozenArtifactStore,
+        prefix: str = "",
+        *,
+        verify_sha256: bool = True,
+        num_threads: int | None = 2,
+    ) -> ColdStartHead:
+        meta = store.read_verified_json(_artifact_path(prefix, "meta.json"))
         feature_names = assert_no_forbidden_features(meta["feature_names"], head="cold")
         obj = cls(
             blocks=meta["blocks"],
@@ -822,28 +928,10 @@ class ColdStartHead:
         obj.feature_names_ = feature_names
         obj.fit_metadata_ = meta.get("fit_metadata", {})
 
-        boosters: dict[int, list[lgb.Booster]] = {}
-        for seed in obj.seeds:
-            entries = meta["booster_files"][str(seed)]
-            seed_list: list[lgb.Booster] = []
-            for ent in entries:
-                fpath = out / ent["file"]
-                if not fpath.is_file():
-                    raise FileNotFoundError(f"Missing ColdStartHead booster file: {fpath}")
-                if verify_sha256:
-                    actual = sha256_file(fpath)
-                    if actual != ent["sha256"]:
-                        raise ValueError(
-                            f"SHA-256 mismatch for {fpath}: actual={actual} != expected={ent['sha256']}"
-                        )
-                b = lgb.Booster(model_file=str(fpath))
-                b_feats = assert_no_forbidden_features(b.feature_name(), head="cold")
-                if b_feats != feature_names:
-                    raise ValueError(f"Loaded booster feature mismatch in {fpath}")
-                seed_list.append(b)
-            boosters[seed] = seed_list
-
-        obj.boosters_ = boosters
+        obj.boosters_ = _load_head_boosters(
+            store, prefix, meta, head="cold", seeds=obj.seeds, feature_names=feature_names,
+            check_features=assert_no_forbidden_features, verify_sha256=verify_sha256, num_threads=obj.num_threads,
+        )
         obj.is_fitted_ = True
         return obj
 

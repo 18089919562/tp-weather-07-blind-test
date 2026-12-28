@@ -54,6 +54,7 @@ from tp07_eval.fair_baseline.calibration import (
 )
 from tp07_eval.official_pp.availability_audit import run_availability_audit
 from tp07_eval.official_pp.collectors import (
+    AIFS_ENS_EXPECTED_PF_MEMBERS, IFS_0P1_ENS_EXPECTED_PF_MEMBERS,
     OPEN_METEO_DEFAULT_MODELS,
     audit_dwd_mosmix_station_coverage,
     clamp_official_pp_scalar_winds,
@@ -359,6 +360,7 @@ def collect_live_official_pp_dataset(
                     init_utc=init_s,
                     leads=sorted(lead_list),
                     include_ens=True,
+                    expected_pf_members=IFS_0P1_ENS_EXPECTED_PF_MEMBERS,
                     include_ens_wind=False,
                     fetch_orography=True,
                     max_workers=max_workers,
@@ -382,6 +384,7 @@ def collect_live_official_pp_dataset(
             frames.append(
                 fetch_ecmwf_aifs_ens(
                     stations_df,
+                    expected_pf_members=AIFS_ENS_EXPECTED_PF_MEMBERS,
                     init_utc=init_s,
                     leads=sorted(lead_list),
                     fetch_orography=True,

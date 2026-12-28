@@ -25,7 +25,9 @@ from path_clite_v2.schemas import (
     CUTOFF_CHANNELS,
     CUTOFF_MODES,
     FORECAST_FIELD_GROUPS,
+    canonicalize_live_models,
     format_utc_iso,
+    quarantine_incomplete_ensembles,
     recompute_effective_avail_and_tier,
     to_utc_ns,
     utc_now,
@@ -89,6 +91,56 @@ def pair_mosmix_cycle_for_init(init_utc: pd.Timestamp | str) -> pd.Timestamp:
     if init_ts.hour not in (0, 12):
         raise ValueError(f"Causal MOSMIX pairing expects 00Z or 12Z cycle; got {init_ts}")
     return pd.Timestamp(init_ts - pd.Timedelta(hours=3)).as_unit("ns")
+
+
+# Each expression occurs once per UTC day. The cycle hour is relative to that
+# scheduled day (24 means the next midnight for pre-init MOSMIX).
+SCHEDULE_SLOTS: Final = {
+    "35 22 * * *": ("harvest-mosmix", 24, "fast"),
+    "35 10 * * *": ("harvest-mosmix", 12, "fast"),
+    "20 3 * * *": ("harvest-wave1", 0, "fast"),
+    "20 15 * * *": ("harvest-wave1", 12, "fast"),
+    "10 4 * * *": ("harvest-pre-fast", 0, "fast"),
+    "10 16 * * *": ("harvest-pre-fast", 12, "fast"),
+    "45 6 * * *": ("harvest-wave3a", 0, "full"),
+    "45 18 * * *": ("harvest-wave3a", 12, "full"),
+    "40 7 * * *": ("harvest-wave3b", 0, "full"),
+    "40 19 * * *": ("harvest-wave3b", 12, "full"),
+    "25 8 * * *": ("harvest-wave4", 0, "full"),
+    "25 20 * * *": ("harvest-wave4", 12, "full"),
+    "45 5 * * *": ("seal-fast", 0, "fast"),
+    "45 17 * * *": ("seal-fast", 12, "fast"),
+    "0 10 * * *": ("seal-full", 0, "full"),
+    "0 22 * * *": ("seal-full", 12, "full"),
+    "15 1 * * *": ("collect-obs", 0, "daily"),
+}
+
+
+def resolve_schedule_slot(
+    cron: str, created_at: pd.Timestamp | str, *, now_utc: pd.Timestamp | str | None = None,
+) -> dict[str, Any]:
+    """Pin the last occurrence at run creation, even on a later retry or rerun."""
+    if cron not in SCHEDULE_SLOTS:
+        raise ValueError(f"Unknown schedule: {cron!r}")
+    action, cycle_hour, window = SCHEDULE_SLOTS[cron]
+    created = to_utc_ns(created_at)
+    now = utc_now() if now_utc is None else to_utc_ns(now_utc)
+    if pd.isna(created) or pd.isna(now) or created > now:
+        raise ValueError("Invalid schedule creation time")
+    minute, hour = map(int, cron.split()[:2])
+    scheduled = created.normalize() + pd.Timedelta(hours=hour, minutes=minute)
+    if scheduled > created:
+        scheduled -= pd.Timedelta(days=1)
+    cycle = scheduled.normalize() + pd.Timedelta(hours=cycle_hour)
+    cutoff = compute_cutoff_utc(cycle, window) if window != "daily" else None
+    status = "late_schedule_slot" if now >= scheduled + pd.Timedelta(minutes=1) else "on_time"
+    if action.startswith("harvest-") and now >= cutoff - pd.Timedelta(seconds=120):
+        status = "missed_schedule_slot"
+    return {
+        "action": action, "cycle_utc": format_utc_iso(cycle), "window_type": window,
+        "scheduled_utc": format_utc_iso(scheduled), "cutoff_utc": format_utc_iso(cutoff),
+        "delay_seconds": (now - scheduled).total_seconds(), "status": status,
+    }
 
 
 def resolve_cycle_utc(
@@ -208,8 +260,12 @@ def apply_cutoff_gate(
     *,
     allow_mosmix_causal_pairing: bool = True,
     enforce_post_valid_guard: bool = True,
+    require_full_ensemble_inventory: bool = False,
 ) -> CutoffGateResult:
     """Apply strict arrival-time cutoff gate to `live_forecasts_v2` BEFORE any shadow modeling.
+
+    Production callers must set require_full_ensemble_inventory. The low-level
+    default retains the v2.1 interface for explicitly sampled subsets.
 
     Rules:
     1. Selects rows belonging to `init_utc` PLUS (if `allow_mosmix_causal_pairing=True`)
@@ -266,9 +322,17 @@ def apply_cutoff_gate(
             per_model_audit={},
         )
 
-    work = live_df.copy()
+    work = canonicalize_live_models(live_df)
     work["forecast_init_time_utc"] = to_utc_ns(work["forecast_init_time_utc"])
     work["forecast_valid_time_utc"] = to_utc_ns(work["forecast_valid_time_utc"])
+    if require_full_ensemble_inventory:
+        quarantine_incomplete_ensembles(work)
+        # Recomputing a derived timestamp must not repair unknown persisted wind provenance.
+        wind_clocks = ["wind_first_seen_utc", "wind_upstream_lm_utc", "wind_effective_avail_utc"]
+        ensemble = work.model_name.isin(("ecmwf_aifs_ens_mean", "ecmwf_aifs_ens_cf", "ecmwf_ifs_0p1_ens_mean"))
+        if ensemble.any():
+            unknown = work.reindex(columns=wind_clocks).isna().any(axis=1)
+            work.loc[ensemble & unknown, [c for c in FORECAST_FIELD_GROUPS["wind"] if c in work]] = np.nan
     work = recompute_effective_avail_and_tier(work)
 
     # Select exact cycle rows + causal MOSMIX rows (init - 3h)
@@ -384,7 +448,8 @@ def apply_cutoff_gate(
                 models_partially_excluded_cutoff[m_str] = list(leads_cut)
         elif n_cut > 0:
             models_excluded_cutoff.add(m_str)
-        elif n_oth > 0:
+        # A failed lead is independent of the fate of the model's other leads.
+        if n_oth > 0:
             models_missing_other.add(m_str)
 
         per_model_audit[m_str] = {

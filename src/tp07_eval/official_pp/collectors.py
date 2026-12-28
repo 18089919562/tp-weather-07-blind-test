@@ -33,7 +33,10 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Final, Iterable, Mapping, Sequence
+from dataclasses import replace
+from decimal import Decimal, InvalidOperation
+from numbers import Integral
+from typing import Any, Callable, Final, Iterable, Mapping, Sequence, TypeVar
 
 import eccodes
 import numpy as np
@@ -52,6 +55,10 @@ from tp07_eval.official_pp.http_utils import (
     bilinear_sample_regular_ll,
     build_http_session,
     decode_regular_ll_grib2_message,
+    grib_interval_hours,
+    grib_step_metadata,
+    matches_extrema_interval,
+    matches_grib_field,
     haversine_km,
     normalize_cloud_pct,
     parse_http_last_modified,
@@ -80,7 +87,9 @@ ECMWF_MIRRORS: Final[tuple[tuple[str, str], ...]] = (
     ("ECMWF_GCS", "https://storage.googleapis.com/ecmwf-open-data"),
     ("ECMWF_DATA_INT", "https://data.ecmwf.int/forecasts"),
 )
-_ECMWF_STICKY_MIRROR_IDX: int = 0
+ECMWF_AUTHORITATIVE_LM_MIRRORS: Final[frozenset[str]] = frozenset({"ECMWF_AWS_S3", "ECMWF_GCS"})
+_ECMWF_AUTHORITATIVE_MIRROR_INDICES: Final[tuple[int, ...]] = (0, 1)
+_ECMWF_STICKY_MIRROR_IDX: int = 0  # Only authoritative mirrors may become sticky.
 NOAA_GFS_MIRRORS: Final[tuple[tuple[str, str], ...]] = (
     ("NOAA_GFS_AWS_S3", "https://noaa-gfs-bdp-pds.s3.amazonaws.com"),
     ("NOAA_GFS_NOMADS", "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod"),
@@ -454,6 +463,27 @@ def empty_unified_forecast_df() -> pd.DataFrame:
     return df
 
 
+def _normalize_extrema_window_hours(value: Any) -> int | None:
+    """Keep exact Int16 hours without rounding decimal inputs through binary floats."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, str):
+        try:
+            value = Decimal(value.strip())
+        except (InvalidOperation, ValueError):
+            return None
+    if isinstance(value, Decimal):
+        if not value.is_finite() or not -32768 <= value <= 32767 or value != value.to_integral_value():
+            return None
+    elif isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or value != np.trunc(value):
+            return None
+    elif not isinstance(value, Integral):
+        return None
+    hours = int(value)
+    return hours if -32768 <= hours <= 32767 else None
+
+
 def normalize_unified_forecast_df(rows_or_df: list[dict[str, Any]] | pd.DataFrame) -> pd.DataFrame:
     """Normalize a list of row dicts or DataFrame into the strict unified schema."""
     prior_audit: Mapping[str, Any] | None = None
@@ -503,12 +533,9 @@ def normalize_unified_forecast_df(rows_or_df: list[dict[str, Any]] | pd.DataFram
     df["provenance_class_code"] = pd.to_numeric(df["provenance_class_code"], errors="coerce").fillna(1).astype(np.int8)
     for col in ("forecast_lead_hours", "n_members"):
         df[col] = pd.to_numeric(df[col], errors="coerce").round().astype("Int16")
-    windows = df["fc_extrema_window_hours"]
-    numeric = pd.to_numeric(windows, errors="coerce")
-    valid = ~windows.map(lambda v: isinstance(v, (bool, np.bool_))) & numeric.map(
-        lambda v: pd.notna(v) and float(v).is_integer()
+    df["fc_extrema_window_hours"] = pd.array(
+        [_normalize_extrema_window_hours(v) for v in df["fc_extrema_window_hours"]], dtype="Int16"
     )
-    df["fc_extrema_window_hours"] = numeric.where(valid).astype("Int16")
     for col in _FLOAT_COLS:
         df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
     for col in _STR_COLS:
@@ -1150,6 +1177,7 @@ def decode_naefs_grib2_bytes(
     grib_bytes: bytes,
     *,
     stat: str,
+    lead_h: int | None = None,
     lats: np.ndarray,
     lons: np.ndarray,
 ) -> dict[str, np.ndarray]:
@@ -1166,15 +1194,20 @@ def decode_naefs_grib2_bytes(
         raise ValueError("Empty or invalid GRIB2 buffer in decode_naefs_grib2_bytes")
 
     wanted_hag = {"2t", "tmax", "tmin", "10u", "10v", "10si", "2d", "2r"}
+    intervals: set[tuple[int, int] | None] = set()
     out: dict[str, np.ndarray] = {}
     for mbytes in msgs:
         clean_mbytes = validate_single_grib2_message(mbytes)
         gid = eccodes.codes_new_from_message(clean_mbytes)
         try:
-            tol = str(eccodes.codes_get(gid, "typeOfLevel"))
             sname = str(eccodes.codes_get(gid, "shortName"))
-            if not ((tol == "heightAboveGround" and sname in wanted_hag) or (tol == "surface" and sname == "sp")):
+            if sname not in wanted_hag and sname != "sp":
                 continue
+            meta = grib_step_metadata(gid)
+            if not matches_grib_field(meta, sname) or (sname in ("tmax", "tmin") and sname in out):
+                raise ValueError(f"Invalid or duplicate NAEFS field {sname}")
+            if sname in ("tmax", "tmin"):
+                intervals.add(grib_interval_hours(meta))
             ni = int(eccodes.codes_get(gid, "Ni"))
             nj = int(eccodes.codes_get(gid, "Nj"))
             lat1 = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
@@ -1215,6 +1248,14 @@ def decode_naefs_grib2_bytes(
         else:
             out[sname] = sampled
 
+    if intervals:
+        bounds = next(iter(intervals)) if len(intervals) == 1 else None
+        if bounds is None or bounds[1] - bounds[0] != 6 or (lead_h is not None and bounds[1] != lead_h):
+            out.pop("tmax", None)
+            out.pop("tmin", None)
+            out["fc_extrema_window_hours"] = np.full(len(lats), np.nan)
+        else:
+            out["fc_extrema_window_hours"] = np.full(len(lats), 6)
     return out
 
 
@@ -1235,7 +1276,7 @@ def fetch_naefs_bc(
     """
     stns = normalize_stations_df(stations_df)
     lead_list = [int(h) for h in leads]
-    stat_list = [str(s).lower() for s in stats]
+    stat_list = list(dict.fromkeys("ge50pt" if str(s).lower() == "gemed" else str(s).lower() for s in stats))
     if len(stns) == 0 or not lead_list or not stat_list:
         return empty_unified_forecast_df()
 
@@ -1326,7 +1367,7 @@ def fetch_naefs_bc(
         if not rec.content or len(rec.content) < 16 or b"GRIB" not in rec.content[:16]:
             return lead_h, st, rec, None, "decode_error"
         try:
-            decoded = decode_naefs_grib2_bytes(rec.content, stat=st, lats=sample_lats, lons=sample_lons)
+            decoded = decode_naefs_grib2_bytes(rec.content, stat=st, lead_h=lead_h, lats=sample_lats, lons=sample_lons)
             return lead_h, st, rec, decoded, "ok"
         except Exception:
             return lead_h, st, rec, None, "decode_error"
@@ -1419,8 +1460,11 @@ def fetch_naefs_bc(
 
                         r["fc_tmax_c"] = float(dec["tmax"][i]) if "tmax" in dec else np.nan
                         r["fc_tmin_c"] = float(dec["tmin"][i]) if "tmin" in dec else np.nan
-                        if "tmax" in dec or "tmin" in dec:
-                            r["fc_extrema_window_hours"] = 6
+                        if np.isfinite(r["fc_tmax_c"]) or np.isfinite(r["fc_tmin_c"]):
+                            window = dec.get("fc_extrema_window_hours", 6)
+                            r["fc_extrema_window_hours"] = window[i] if isinstance(window, np.ndarray) else window
+                        else:
+                            r["fc_extrema_window_hours"] = pd.NA
                         r["fc_wind_ms"] = float(dec["10si"][i]) if "10si" in dec else np.nan
                         r["fc_wind_raw_ms"] = float(dec["10si_raw"][i]) if "10si_raw" in dec else np.nan
                         r["fc_u10_ms"] = float(dec["10u"][i]) if "10u" in dec else np.nan
@@ -1454,7 +1498,14 @@ def fetch_naefs_bc(
                     r.update(group_timestamp_columns(groups))
                 rows.append(r)
 
-    return normalize_unified_forecast_df(rows)
+    result = normalize_unified_forecast_df(rows)
+    result.attrs["step_errors"] = {
+        ("naefs_bc_" + stat, h): "invalid_extrema_window"
+        for (h, stat), (_, decoded, _) in by_key.items()
+        if decoded is not None and "fc_extrema_window_hours" in decoded
+        and np.asarray(pd.isna(decoded["fc_extrema_window_hours"])).all()
+    }
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1512,59 +1563,79 @@ def _coalesce_byte_entries(
     return chunks
 
 
+def _is_mirror_outage(rec: HttpResponseRecord) -> bool:
+    """Only throttle, server and transport failures justify switching the preferred mirror."""
+    return rec.error_reason in {"http_429_rate_limited", "timeout", "network_error"} or (
+        rec.status_code is not None and rec.status_code in {429, 500, 502, 503, 504}
+    )
+
+
+def _ecmwf_start_mirror() -> int:
+    preferred = _ECMWF_STICKY_MIRROR_IDX
+    return preferred if preferred in _ECMWF_AUTHORITATIVE_MIRROR_INDICES else 0
+
+
+_Decoded = TypeVar("_Decoded")
+
+
+def _fetch_ecmwf_with_failover(
+    session: requests.Session,
+    rel_path: str,
+    decode: Callable[[HttpResponseRecord, str], _Decoded],
+    *,
+    read_timeout: float,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, HttpResponseRecord, _Decoded | None]:
+    """Apply the same publication, failover and stickiness rules to indexes and byte ranges."""
+    global _ECMWF_STICKY_MIRROR_IDX
+    start_m = _ecmwf_start_mirror()
+    auth_order = [start_m] + [i for i in _ECMWF_AUTHORITATIVE_MIRROR_INDICES if i != start_m]
+    had_auth_outage = False
+    switch_preference = False
+    for m_idx in [*auth_order, 2]:
+        authoritative = m_idx in _ECMWF_AUTHORITATIVE_MIRROR_INDICES
+        if not authoritative and not had_auth_outage:
+            # Both clouds returned 404. Wait for publication on a trusted mirror.
+            break
+        src, base = ECMWF_MIRRORS[m_idx]
+        rec = request_with_retry(
+            session, "GET", f"{base}/{rel_path}", headers=headers,
+            timeout=(10.0, read_timeout), max_attempts=2, backoff_base_s=0.5, backoff_max_s=2.0,
+        )
+        if rec.error_reason == "ok":
+            try:
+                decoded = decode(rec, src)
+            except Exception as exc:
+                rec = replace(rec, error_reason="decode_error", error_detail=str(exc))
+            else:
+                if authoritative and m_idx != start_m and switch_preference:
+                    _ECMWF_STICKY_MIRROR_IDX = m_idx
+                return m_idx, rec, decoded
+        last_idx, last_rec = m_idx, rec
+        if authoritative and rec.status_code != 404 and rec.error_reason != "http_404_not_published":
+            had_auth_outage = True
+            switch_preference |= _is_mirror_outage(rec)
+    return last_idx, last_rec, None
+
+
 def _fetch_ecmwf_index_with_failover(
     session: requests.Session,
     rel_base: str,
 ) -> tuple[str, str, HttpResponseRecord, list[dict[str, Any]] | None]:
-    """Fetch `{rel_base}.index` across ordered ECMWF mirrors (`AWS S3 -> GCS -> data.ecmwf.int`) with sticky 503 failover."""
-    global _ECMWF_STICKY_MIRROR_IDX
-    start_m = _ECMWF_STICKY_MIRROR_IDX
-    order = [(start_m, ECMWF_MIRRORS[start_m])] + [
-        (idx, m) for idx, m in enumerate(ECMWF_MIRRORS) if idx != start_m
-    ]
-    last_src, last_base = order[0][1]
-    last_rec: HttpResponseRecord | None = None
-    for m_idx, (src, base) in order:
-        idx_url = f"{base}/{rel_base}.index"
-        rec = request_with_retry(
-            session,
-            "GET",
-            idx_url,
-            timeout=(10.0, 20.0),
-            max_attempts=2,
-            backoff_base_s=0.5,
-            backoff_max_s=2.0,
-        )
-        last_src, last_base, last_rec = src, base, rec
-        if rec.error_reason == "ok":
-            if not rec.content or not rec.content.strip():
-                last_rec = HttpResponseRecord(
-                    status_code=rec.status_code,
-                    content=rec.content,
-                    headers=rec.headers,
-                    url=rec.url,
-                    wall_clock_seen_utc=rec.wall_clock_seen_utc,
-                    error_reason="decode_error",
-                    error_detail="Empty ECMWF .index body",
-                )
-                continue
-            try:
-                entries = parse_ecmwf_ndjson_index(rec.content.decode("utf-8", errors="replace"))
-                _ECMWF_STICKY_MIRROR_IDX = m_idx
-                return src, base, rec, entries
-            except Exception as exc:
-                last_rec = HttpResponseRecord(
-                    status_code=rec.status_code,
-                    content=rec.content,
-                    headers=rec.headers,
-                    url=rec.url,
-                    wall_clock_seen_utc=rec.wall_clock_seen_utc,
-                    error_reason="decode_error",
-                    error_detail=f"Malformed ECMWF NDJSON index: {exc}",
-                )
-                continue
-    assert last_rec is not None
-    return last_src, last_base, last_rec, None
+    """Fetch and validate the index before accepting a mirror."""
+    def _decode_index(rec: HttpResponseRecord, _src: str) -> list[dict[str, Any]]:
+        if not rec.content or not rec.content.strip():
+            raise ValueError("Empty ECMWF .index body")
+        try:
+            return parse_ecmwf_ndjson_index(rec.content.decode("utf-8", errors="replace"))
+        except ValueError as exc:
+            raise ValueError(f"Malformed ECMWF NDJSON index: {exc}") from exc
+
+    idx, rec, entries = _fetch_ecmwf_with_failover(
+        session, f"{rel_base}.index", _decode_index, read_timeout=20.0,
+    )
+    src, base = ECMWF_MIRRORS[idx]
+    return src, base, rec, entries
 
 
 def ecmwf_payload_arrivals(
@@ -1597,6 +1668,35 @@ def _ecmwf_forecast_arrivals(
     return groups, lm, seen if entries else failure_seen
 
 
+def _verified_ecmwf_entry(entry, meta, rel_base):
+    """Use the wire member ID only after matching it to the requested file and index."""
+    param = entry["param"]
+    if not matches_grib_field(meta, param):
+        if param in ("mx2t3", "mn2t3", "mx2t6", "mn2t6"):
+            bounds = grib_interval_hours(meta)
+            if bounds is None or bounds[1] - bounds[0] != int(param[-1]):
+                raise ValueError("invalid_extrema_window")
+        raise ValueError(f"Unexpected GRIB2 field for {param}")
+    stamped = dict(entry, _grib_meta=meta)
+    if not meta:
+        return stamped
+    kind = entry.get("type")
+    requested = ("cf" if rel_base.endswith("-cf") else
+                 "pf" if rel_base.endswith(("-pf", "-ef-sfc")) else kind)
+    if requested not in ("cf", "pf"):
+        return stamped
+    number = meta.get("perturbationNumber")
+    if kind not in (None, requested) or meta.get("dataType") != requested:
+        raise ValueError("Unexpected GRIB2 ensemble dataType")
+    if requested == "cf":
+        if number not in (None, 0) or entry.get("number") not in (None, 0, "0"):
+            raise ValueError("Unexpected control member number")
+    elif type(number) is not int or number <= 0 or str(number) != str(entry.get("number")):
+        raise ValueError("Unexpected perturbationNumber")
+    stamped.update(type=requested, number=number or 0)
+    return stamped
+
+
 def _fetch_ecmwf_entries_parallel(
     session: requests.Session,
     *,
@@ -1608,73 +1708,52 @@ def _fetch_ecmwf_entries_parallel(
     max_workers: int = 4,
 ) -> tuple[list[tuple[dict[str, Any], np.ndarray]], pd.Timestamp, pd.Timestamp, str, str]:
     """Range-GET and decode selected ECMWF `.index` GRIB2 messages with sticky fast mirror failover & <=4 threads."""
-    global _ECMWF_STICKY_MIRROR_IDX
     if not selected_entries:
-        now = utc_now()
-        return [], pd.NaT, now, "ok", f"{ECMWF_MIRRORS[primary_mirror_idx][1]}/{rel_base}.grib2"
+        idx = primary_mirror_idx if primary_mirror_idx in _ECMWF_AUTHORITATIVE_MIRROR_INDICES else _ecmwf_start_mirror()
+        return [], pd.NaT, utc_now(), "ok", f"{ECMWF_MIRRORS[idx][1]}/{rel_base}.grib2"
 
     chunks = _coalesce_byte_entries(selected_entries)
-    active_idx = [int(primary_mirror_idx)]
 
     def _fetch_chunk(
         chunk: tuple[int, int, list[dict[str, Any]]],
     ) -> tuple[list[tuple[dict[str, Any], np.ndarray]], pd.Timestamp, pd.Timestamp, str, str]:
-        global _ECMWF_STICKY_MIRROR_IDX
         c_start, c_end, c_entries = chunk
-        rng = f"bytes={c_start}-{c_end}"
         expected_len = c_end - c_start + 1
-        start_m = active_idx[0]
-        order = [(start_m, ECMWF_MIRRORS[start_m])] + [
-            (idx, m) for idx, m in enumerate(ECMWF_MIRRORS) if idx != start_m
-        ]
-        last_rec: HttpResponseRecord | None = None
-        last_reason = "network_error"
-        for m_idx, (_src, base) in order:
-            grib_url = f"{base}/{rel_base}.grib2"
-            # Fast single retry on transient 503 SlowDown before failing over cleanly to GCS/data.ecmwf.int
-            rec = request_with_retry(
-                session,
-                "GET",
-                grib_url,
-                headers={"Range": rng},
-                timeout=(10.0, 35.0),
-                max_attempts=2,
-                backoff_base_s=0.5,
-                backoff_max_s=2.0,
-            )
-            last_rec = rec
-            if rec.error_reason != "ok":
-                last_reason = rec.error_reason
-                continue
-            # Partial-Range integrity: require HTTP 206 when c_start > 0, valid 200/206, sufficient length,
-            # GRIB magic header, and clean eccodes decode; on corrupt payload fail over to next mirror!
-            if (c_start > 0 and rec.status_code != 206) or rec.status_code not in (200, 206):
-                last_reason = "decode_error"
-                continue
-            if len(rec.content) < expected_len:
-                last_reason = "decode_error"
-                continue
-            try:
-                lm = parse_http_last_modified(rec.headers.get("Last-Modified"))
-                decoded_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
-                for entry in c_entries:
-                    rel_off = int(entry["_offset"]) - c_start
-                    length = int(entry["_length"])
-                    msg_slice = rec.content[rel_off : rel_off + length]
-                    if len(msg_slice) < 20 or msg_slice[:4] != b"GRIB":
-                        raise ValueError("Corrupt or non-GRIB2 payload slice from ECMWF mirror")
-                    vals, _meta = decode_regular_ll_grib2_message(msg_slice, slats, slons)
-                    stamped = dict(entry, _chunk_lm_utc=lm, _chunk_seen_utc=rec.wall_clock_seen_utc)
-                    decoded_pairs.append((stamped, vals))
-            except Exception:
-                last_reason = "decode_error"
-                continue
-            active_idx[0] = m_idx
-            _ECMWF_STICKY_MIRROR_IDX = m_idx
-            return decoded_pairs, lm, rec.wall_clock_seen_utc, "ok", grib_url
 
-        assert last_rec is not None
-        return [], pd.NaT, last_rec.wall_clock_seen_utc, last_reason, last_rec.url
+        def _decode_chunk(
+            rec: HttpResponseRecord, src_tag: str,
+        ) -> tuple[list[tuple[dict[str, Any], np.ndarray]], pd.Timestamp]:
+            if (c_start > 0 and rec.status_code != 206) or rec.status_code not in (200, 206):
+                raise ValueError("Invalid ECMWF Range response status")
+            if len(rec.content) < expected_len:
+                raise ValueError("Truncated ECMWF Range response")
+            if src_tag in ECMWF_AUTHORITATIVE_LM_MIRRORS:
+                lm = parse_http_last_modified(rec.headers.get("Last-Modified"))
+            else:
+                # data.ecmwf.int reports a synthetic schedule (+16..70 min for AIFS), not upload time.
+                lm = pd.NaT
+            decoded_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
+            for entry in c_entries:
+                rel_off = int(entry["_offset"]) - c_start
+                length = int(entry["_length"])
+                msg_slice = rec.content[rel_off : rel_off + length]
+                if len(msg_slice) < 20 or msg_slice[:4] != b"GRIB":
+                    raise ValueError("Corrupt or non-GRIB2 payload slice from ECMWF mirror")
+                vals, _meta = decode_regular_ll_grib2_message(msg_slice, slats, slons)
+                stamped = _verified_ecmwf_entry(entry, _meta, rel_base)
+                stamped.update(_chunk_lm_utc=lm, _chunk_seen_utc=rec.wall_clock_seen_utc)
+                decoded_pairs.append((stamped, vals))
+            return decoded_pairs, lm
+
+        idx, rec, decoded = _fetch_ecmwf_with_failover(
+            session, f"{rel_base}.grib2", _decode_chunk, read_timeout=35.0,
+            headers={"Range": f"bytes={c_start}-{c_end}"},
+        )
+        if decoded is None:
+            reason = "invalid_extrema_window" if rec.error_detail == "invalid_extrema_window" else rec.error_reason
+            return [], pd.NaT, rec.wall_clock_seen_utc, reason, rec.url
+        pairs, lm = decoded
+        return pairs, lm, rec.wall_clock_seen_utc, "ok", f"{ECMWF_MIRRORS[idx][1]}/{rel_base}.grib2"
 
     workers = max(1, min(int(max_workers), MAX_HTTP_THREADS, len(chunks)))
     if workers <= 1 or len(chunks) == 1:
@@ -1686,16 +1765,19 @@ def _fetch_ecmwf_entries_parallel(
     all_pairs: list[tuple[dict[str, Any], np.ndarray]] = []
     lms: list[pd.Timestamp] = []
     seens = [result[2] for result in chunk_results]
-    used_url = f"{ECMWF_MIRRORS[active_idx[0]][1]}/{rel_base}.grib2"
+    used_url = chunk_results[-1][4]
 
     for pairs, lm, seen, reason, url in chunk_results:
-        used_url = url
         if reason != "ok":
             return [], pd.NaT, max(seens), reason, url
         if pd.notna(lm):
             lms.append(lm)
         all_pairs.extend(pairs)
 
+    identities = [(e["param"], e["type"], e["number"]) for e, _ in all_pairs
+                  if e.get("_grib_meta") and e.get("type") in ("cf", "pf")]
+    if len(identities) != len(set(identities)):
+        return [], pd.NaT, max(seens), "decode_error", used_url
     lm_out = max(lms) if lms and len(lms) == len(chunk_results) else pd.NaT
     seen_out = max(seens) if seens else utc_now()
     return all_pairs, lm_out, seen_out, "ok", used_url
@@ -1735,6 +1817,59 @@ def _fetch_ecmwf_surface_orography_m(
 # ---------------------------------------------------------------------------
 
 
+def ifs_extrema_intervals_valid(pairs: Sequence[tuple[dict, np.ndarray]], lead: int) -> bool:
+    width = 3 if lead <= 144 else 6
+    return all(matches_extrema_interval(entry.get("_grib_meta", {}), lead, width)
+               for entry, _ in pairs if entry["param"] in (f"mx2t{width}", f"mn2t{width}"))
+
+
+AIFS_ENS_EXPECTED_PF_MEMBERS: Final = 50
+IFS_0P1_ENS_EXPECTED_PF_MEMBERS: Final = 50
+ENSEMBLE_MEMBER_COUNTS: Final = {
+    "ecmwf_aifs_ens_mean": AIFS_ENS_EXPECTED_PF_MEMBERS + 1,
+    "ecmwf_ifs_0p1_ens_mean": IFS_0P1_ENS_EXPECTED_PF_MEMBERS,
+}
+
+
+def _ensemble_wind(temperatures, u, v):
+    """One scalar speed per member. Missing pairs invalidate only the affected stations."""
+    keys = sorted(temperatures)
+    if not keys or u.keys() != temperatures.keys() or v.keys() != temperatures.keys():
+        return None
+    um = np.vstack([u[k] for k in keys])
+    vm = np.vstack([v[k] for k in keys])
+    complete = (np.isfinite(um) & np.isfinite(vm)).all(axis=0)
+    result = np.full((3, len(complete)), np.nan)
+    if complete.any():
+        us, vs = um[:, complete], vm[:, complete]
+        result[:, complete] = np.hypot(us, vs).mean(axis=0), us.mean(axis=0), vs.mean(axis=0)
+    return result
+
+
+def _publish_wind(row, wind, i):
+    if row["missing_reason"] == "ok" and wind is not None and np.isfinite(wind[:, i]).all():
+        speed, u, v = map(float, wind[:, i])
+        row.update(fc_wind_ms=speed, fc_wind_raw_ms=speed, fc_u10_ms=u, fc_v10_ms=v)
+    else:
+        row.update(wind_first_seen_utc=pd.NaT, wind_upstream_lm_utc=pd.NaT, wind_availability_tier=None)
+
+
+def _one_control(entries: Sequence[Mapping[str, Any]], expected: int | None) -> bool:
+    temps = [e for e in entries if e["param"] == "2t"]
+    return len(temps) == 1 and (expected is None or temps[0].get("type") == "cf")
+
+
+def _complete_pf_inventory(selected, decoded, expected: int | None) -> bool:
+    """Check both inventories before member dictionaries can collapse duplicate IDs."""
+    def ids(entries):
+        return [str(e.get("number")) for e in entries if e["param"] == "2t"]
+
+    requested, received = ids(selected), ids(decoded)
+    required = set(requested) if expected is None else {str(i) for i in range(1, expected + 1)}
+    return (bool(required) and len(requested) == len(received) == len(required)
+            and set(requested) == set(received) == required)
+
+
 def fetch_ecmwf_ifs_0p1(
     stations_df: pd.DataFrame,
     init_utc: str | pd.Timestamp | dt.datetime,
@@ -1742,11 +1877,16 @@ def fetch_ecmwf_ifs_0p1(
     include_ens: bool = True,
     *,
     include_ens_wind: bool = False,
+    expected_pf_members: int | None = None,
     fetch_orography: bool = True,
     max_workers: int = 4,
     session: requests.Session | None = None,
 ) -> pd.DataFrame:
-    """Fetch ECMWF IFS `0.1°` (~9 km) HRES (`oper`) and optional 50-member ENS (`enfo`, default `2t` only)."""
+    """Fetch ECMWF IFS `0.1°` (~9 km) HRES (`oper`) and optional 50-member ENS (`enfo`, default `2t` only).
+
+    Set expected_pf_members=50 for production. None accepts the supplied index
+    as the requested subset for legacy low-level callers.
+    """
     stns = normalize_stations_df(stations_df)
     lead_list = [int(h) for h in leads]
     if len(stns) == 0 or not lead_list:
@@ -1763,7 +1903,7 @@ def fetch_ecmwf_ifs_0p1(
 
     if not np.any(valid_coord):
         now = utc_now()
-        default_src, default_base = ECMWF_MIRRORS[_ECMWF_STICKY_MIRROR_IDX]
+        default_src, default_base = ECMWF_MIRRORS[_ecmwf_start_mirror()]
         rows_inv: list[dict[str, Any]] = []
         for lead_h in lead_list:
             vts = init_ts + pd.Timedelta(hours=lead_h)
@@ -1861,7 +2001,9 @@ def fetch_ecmwf_ifs_0p1(
                         r["model_grid_elevation_m"] = float(orog_m[i])
                     rows.append(r)
             else:
-                oper_params = {"2t", "10u", "10v", "mx2t3", "mn2t3"}
+                width = 3 if lead_h <= 144 else 6
+                tx_key, tn_key = f"mx2t{width}", f"mn2t{width}"
+                oper_params = {"2t", "10u", "10v", tx_key, tn_key}
                 sel = [e for e in entries if e.get("param") in oper_params and e.get("levtype") == "sfc"]
                 pairs, lm_ts, seen_ts, reason, grib_url = _fetch_ecmwf_entries_parallel(
                     sess,
@@ -1875,6 +2017,9 @@ def fetch_ecmwf_ifs_0p1(
                 src = _ecmwf_source_for_url(grib_url, fallback=src)
                 groups, lm_ts, seen_ts = _ecmwf_forecast_arrivals([e for e, _ in pairs], seen_ts)
                 pdict = {str(e["param"]): vals for e, vals in pairs}
+                if not ifs_extrema_intervals_valid(pairs, lead_h):
+                    pdict.pop(tx_key, None)
+                    pdict.pop(tn_key, None)
                 hres_ok = (reason == "ok") and ("2t" in pdict)
                 base_reason = "ok" if hres_ok else (reason if reason != "ok" else "decode_error")
                 done = utc_now()
@@ -1909,10 +2054,11 @@ def fetch_ecmwf_ifs_0p1(
                     )
                     if row_reason == "ok":
                         r["forecast_t2m_c"] = float(pdict["2t"][i] - 273.15)
-                        r["fc_tmax_c"] = float(pdict["mx2t3"][i] - 273.15) if "mx2t3" in pdict else np.nan
-                        r["fc_tmin_c"] = float(pdict["mn2t3"][i] - 273.15) if "mn2t3" in pdict else np.nan
-                        if "mx2t3" in pdict or "mn2t3" in pdict:
-                            r["fc_extrema_window_hours"] = 3
+                        r["fc_tmax_c"] = float(pdict[tx_key][i] - 273.15) if tx_key in pdict else np.nan
+                        r["fc_tmin_c"] = float(pdict[tn_key][i] - 273.15) if tn_key in pdict else np.nan
+                        r["fc_extrema_window_hours"] = (
+                            width if np.isfinite(r["fc_tmax_c"]) or np.isfinite(r["fc_tmin_c"]) else pd.NA
+                        )
                         if "10u" in pdict and "10v" in pdict:
                             u, v = float(pdict["10u"][i]), float(pdict["10v"][i])
                             w = float(math.hypot(u, v))
@@ -1932,7 +2078,7 @@ def fetch_ecmwf_ifs_0p1(
                 e_m_idx = next((i for i, m in enumerate(ECMWF_MIRRORS) if m[0] == e_src), 0)
                 if e_idx_rec.error_reason != "ok" or not e_entries:
                     done = utc_now()
-                    e_idx_reason = e_idx_rec.error_reason if e_idx_rec.error_reason != "ok" else "decode_error"
+                    e_idx_reason = e_idx_rec.error_reason if e_idx_rec.error_reason != "ok" else "incomplete_ensemble"
                     for i, (_, srow) in enumerate(stns.iterrows()):
                         row_reason = "invalid_coordinates" if not valid_coord[i] else e_idx_reason
                         r = _make_base_row(
@@ -1996,24 +2142,17 @@ def fetch_ecmwf_ifs_0p1(
                     else:
                         t_mean = t_std = t_p10 = t_p50 = t_p90 = None
 
-                    wind_mean = u_mean = v_mean = None
-                    common_w_mems = sorted(set(u10_by_mem.keys()) & set(v10_by_mem.keys()))
-                    if common_w_mems:
-                        u_mat = np.vstack([u10_by_mem[m] for m in common_w_mems])
-                        v_mat = np.vstack([v10_by_mem[m] for m in common_w_mems])
-                        w_mat = np.hypot(u_mat, v_mat)
-                        wind_mean = _safe_nanmean_axis0(w_mat)
-                        u_mean = _safe_nanmean_axis0(u_mat)
-                        v_mean = _safe_nanmean_axis0(v_mat)
-
-                    ens_ok = (reason == "ok") and (n_mem > 0) and (t_mean is not None)
-                    base_ens_reason = "ok" if ens_ok else (reason if reason != "ok" else "decode_error")
+                    wind = _ensemble_wind(t2m_by_mem, u10_by_mem, v10_by_mem)
+                    ens_ok = reason == "ok" and _complete_pf_inventory(sel, (e for e, _ in pairs), expected_pf_members)
+                    base_ens_reason = "ok" if ens_ok else (reason if reason != "ok" else "incomplete_ensemble")
+                    if not ens_ok:
+                        groups = {}
 
                     for i, (_, srow) in enumerate(stns.iterrows()):
                         if not valid_coord[i]:
                             row_reason = "invalid_coordinates"
                             row_lm = pd.NaT
-                        elif ens_ok and (t_mean is None or not np.isfinite(t_mean[i])):
+                        elif ens_ok and not np.isfinite(t2m_mat[:, i]).all():
                             row_reason = "decode_error"
                             row_lm = pd.NaT
                         else:
@@ -2045,11 +2184,7 @@ def fetch_ecmwf_ifs_0p1(
                             r["fc_t2m_p50_c"] = float(t_p50[i]) if t_p50 is not None else np.nan
                             r["fc_t2m_p90_c"] = float(t_p90[i]) if t_p90 is not None else np.nan
                             r["n_members"] = n_mem
-                            if wind_mean is not None and u_mean is not None and v_mean is not None:
-                                r["fc_wind_ms"] = float(wind_mean[i])
-                                r["fc_wind_raw_ms"] = float(wind_mean[i])
-                                r["fc_u10_ms"] = float(u_mean[i])
-                                r["fc_v10_ms"] = float(v_mean[i])
+                        _publish_wind(r, wind, i)
                         if orog_m is not None and valid_coord[i]:
                             r["model_grid_elevation_m"] = float(orog_m[i])
                         rows.append(r)
@@ -2070,12 +2205,15 @@ def fetch_ecmwf_aifs_ens(
     init_utc: str | pd.Timestamp | dt.datetime,
     leads: Sequence[int],
     *,
+    expected_pf_members: int | None = None,
     fetch_orography: bool = True,
     max_workers: int = 4,
     session: requests.Session | None = None,
 ) -> pd.DataFrame:
     """Fetch ECMWF AIFS-ENS (`0.25°`, 1 `cf` + 50 `pf` = 51 members) for `2t, 10u, 10v`.
 
+    Set expected_pf_members=50 for production. None accepts the supplied index
+    as the requested subset for legacy low-level callers.
     Computes per-member scalar wind speed `hypot(u_m, v_m)` BEFORE taking the 51-member ensemble mean,
     and emits BOTH `ecmwf_aifs_ens_mean` (`n_members=51`) and `ecmwf_aifs_ens_cf` (`n_members=1`).
     """
@@ -2095,7 +2233,7 @@ def fetch_ecmwf_aifs_ens(
 
     if not np.any(valid_coord):
         now = utc_now()
-        default_src, default_base = ECMWF_MIRRORS[_ECMWF_STICKY_MIRROR_IDX]
+        default_src, default_base = ECMWF_MIRRORS[_ecmwf_start_mirror()]
         rows_inv: list[dict[str, Any]] = []
         for lead_h in lead_list:
             vts = init_ts + pd.Timedelta(hours=lead_h)
@@ -2172,10 +2310,11 @@ def fetch_ecmwf_aifs_ens(
             v10_mems: dict[str, np.ndarray] = {}
 
             cf_ok = False
+            sel_cf = []
             cf_chunks: list[dict[str, Any]] = []
             cf_seen = utc_now()
             cf_url = cf_idx_rec.url
-            cf_reason = cf_idx_rec.error_reason if cf_idx_rec.error_reason != "ok" else ("ok" if cf_entries else "decode_error")
+            cf_reason = cf_idx_rec.error_reason if cf_idx_rec.error_reason != "ok" else ("ok" if cf_entries else "incomplete_ensemble")
 
             if cf_idx_rec.error_reason == "ok" and cf_entries:
                 cf_m_idx = next((i for i, m in enumerate(ECMWF_MIRRORS) if m[0] == cf_src), 0)
@@ -2206,10 +2345,11 @@ def fetch_ecmwf_aifs_ens(
                             v10_mems["cf"] = vals
 
             pf_ok = False
+            sel_pf = []
             pf_chunks: list[dict[str, Any]] = []
             pf_seen = utc_now()
             pf_url = pf_idx_rec.url
-            pf_reason = pf_idx_rec.error_reason if pf_idx_rec.error_reason != "ok" else ("ok" if pf_entries else "decode_error")
+            pf_reason = pf_idx_rec.error_reason if pf_idx_rec.error_reason != "ok" else ("ok" if pf_entries else "incomplete_ensemble")
 
             if pf_idx_rec.error_reason == "ok" and pf_entries:
                 pf_m_idx = next((i for i, m in enumerate(ECMWF_MIRRORS) if m[0] == pf_src), 0)
@@ -2247,7 +2387,12 @@ def fetch_ecmwf_aifs_ens(
             done = utc_now()
             # Emit control member `ecmwf_aifs_ens_cf` (strictly require decoded `2t`; never stamp "ok" with NaN!)
             cf_groups, cf_lm, cf_seen = _ecmwf_forecast_arrivals(cf_chunks, cf_seen)
-            cf_has_2t = cf_ok and ("cf" in t2m_mems)
+            cf_has_2t = (cf_ok and _one_control(sel_cf, expected_pf_members)
+                         and _one_control(cf_chunks, expected_pf_members))
+            control_wind = None
+            if "cf" in u10_mems and "cf" in v10_mems:
+                u, v = u10_mems["cf"], v10_mems["cf"]
+                control_wind = np.vstack([np.hypot(u, v), u, v])
             cf_base_reason = "ok" if cf_has_2t else ("decode_error" if cf_reason == "ok" else cf_reason)
             for i, (_, srow) in enumerate(stns.iterrows()):
                 if not valid_coord[i]:
@@ -2281,31 +2426,25 @@ def fetch_ecmwf_aifs_ens(
                 if row_reason == "ok":
                     r_cf["forecast_t2m_c"] = float(t2m_mems["cf"][i])
                     r_cf["n_members"] = 1
-                    if "cf" in u10_mems and "cf" in v10_mems:
-                        u, v = float(u10_mems["cf"][i]), float(v10_mems["cf"][i])
-                        w = float(math.hypot(u, v))
-                        r_cf["fc_u10_ms"] = u
-                        r_cf["fc_v10_ms"] = v
-                        r_cf["fc_wind_ms"] = w
-                        r_cf["fc_wind_raw_ms"] = w
+                _publish_wind(r_cf, control_wind, i)
                 if orog_m is not None and valid_coord[i]:
                     r_cf["model_grid_elevation_m"] = float(orog_m[i])
                 rows.append(r_cf)
 
             # Emit 51-member ensemble mean `ecmwf_aifs_ens_mean` (per-member scalar wind speed!)
             t_keys = sorted(t2m_mems.keys())
-            ens_ok = (cf_ok or pf_ok) and len(t_keys) > 0
+            pf_has_2t = pf_ok and _complete_pf_inventory(sel_pf, pf_chunks, expected_pf_members)
+            ens_ok = cf_has_2t and pf_has_2t
             if ens_ok:
                 ens_base_reason = "ok"
+            elif not cf_has_2t:
+                ens_base_reason = cf_reason if cf_reason != "ok" else "incomplete_ensemble"
             elif pf_reason != "ok":
                 ens_base_reason = pf_reason
-            elif cf_reason != "ok":
-                ens_base_reason = cf_reason
             else:
-                ens_base_reason = "decode_error"
-            pf_has_2t = pf_ok and any(k.startswith("pf_") for k in t2m_mems)
+                ens_base_reason = "incomplete_ensemble"
             # Distinguish the control member from perturbed member number zero.
-            ens_chunks = [dict(entry, number="cf") for entry in cf_chunks] + pf_chunks
+            ens_chunks = ([dict(entry, number="cf") for entry in cf_chunks] + pf_chunks) if ens_ok else []
             ens_groups, ens_lm, ens_seen = _ecmwf_forecast_arrivals(ens_chunks, max(cf_seen, pf_seen))
             ens_src = pf_src if pf_has_2t else (cf_src if cf_has_2t else (pf_src if pf_ok else cf_src))
             ens_url = pf_url if pf_has_2t else (cf_url if cf_has_2t else (pf_url if pf_ok else cf_url))
@@ -2317,21 +2456,12 @@ def fetch_ecmwf_aifs_ens(
             else:
                 t_mean = t_std = t_p10 = t_p50 = t_p90 = None
 
-            w_keys = sorted(set(u10_mems.keys()) & set(v10_mems.keys()))
-            w_mean = u_mean = v_mean = None
-            if w_keys:
-                u_mat = np.vstack([u10_mems[k] for k in w_keys])
-                v_mat = np.vstack([v10_mems[k] for k in w_keys])
-                w_mat = np.hypot(u_mat, v_mat)  # per-member scalar speed BEFORE ensemble mean!
-                w_mean = _safe_nanmean_axis0(w_mat)
-                u_mean = _safe_nanmean_axis0(u_mat)
-                v_mean = _safe_nanmean_axis0(v_mat)
-
+            wind = _ensemble_wind(t2m_mems, u10_mems, v10_mems) if ens_ok else None
             for i, (_, srow) in enumerate(stns.iterrows()):
                 if not valid_coord[i]:
                     row_reason = "invalid_coordinates"
                     row_lm = pd.NaT
-                elif ens_ok and (t_mean is None or not np.isfinite(t_mean[i])):
+                elif ens_ok and not np.isfinite(t_mat[:, i]).all():
                     row_reason = "decode_error"
                     row_lm = pd.NaT
                 else:
@@ -2363,11 +2493,7 @@ def fetch_ecmwf_aifs_ens(
                     r_ens["fc_t2m_p50_c"] = float(t_p50[i]) if t_p50 is not None else np.nan
                     r_ens["fc_t2m_p90_c"] = float(t_p90[i]) if t_p90 is not None else np.nan
                     r_ens["n_members"] = n_mem
-                    if w_mean is not None and u_mean is not None and v_mean is not None:
-                        r_ens["fc_wind_ms"] = float(w_mean[i])
-                        r_ens["fc_wind_raw_ms"] = float(w_mean[i])
-                        r_ens["fc_u10_ms"] = float(u_mean[i])
-                        r_ens["fc_v10_ms"] = float(v_mean[i])
+                _publish_wind(r_ens, wind, i)
                 if orog_m is not None and valid_coord[i]:
                     r_ens["model_grid_elevation_m"] = float(orog_m[i])
                 rows.append(r_ens)
@@ -2881,7 +3007,7 @@ def _fetch_raw_ecmwf_0p25(
     rows: list[dict[str, Any]] = []
     if not np.any(valid_coord):
         now = utc_now()
-        default_src, default_base = ECMWF_MIRRORS[_ECMWF_STICKY_MIRROR_IDX]
+        default_src, default_base = ECMWF_MIRRORS[_ecmwf_start_mirror()]
         for lead_h in leads:
             vts = init_ts + pd.Timedelta(hours=int(lead_h))
             url_inv = f"{default_base}/{ymd}/{cc}z/{subpath}/{ymd}{cc}0000-{int(lead_h)}h-oper-fc.grib2"

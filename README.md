@@ -1,18 +1,27 @@
-# TP-Weather 0.7 — Path C-Lite v2 Real Arrival-Time Cutoff Blind Test (Winter 2026/27)
+# Path C-Lite v2.2 winter blind test
 
-Unattended, zero-cost, pure-CPU real-time prospective blind-test runner for **TP-Weather 0.7**
-(`tp07_round1` + `tp07_ext_t2m`) against Fair Calibrated single models (`AIFS`, `IFS`, `GFS`, `EqW(Big3)`),
-official post-processing products (`DWD MOSMIX_L`, `NOAA/ECCC NAEFS BC`), high-resolution official NWP
-(`ECMWF IFS 0.1°`, `AIFS-ENS`, `NOAA AI-GFS`, `DWD ICON`, `CMA GRAPES`), and strictly segregated Class-4
-third-party references across the Tibetan Plateau (`M4_120` station universe).
+This CPU-only runner compares TP-0.7 (`tp07_round1` and `tp07_ext_t2m`) with all six frozen
+TP-0.8 lag0 suites across the Tibetan Plateau. The three temperature suites are
+`tp08_t2m_core_00z_24_72`, `tp08_t2m_ext_12_168` and `tp08_t2m_app_6_18_g1`.
+The other suites are `tp08_tmax_official`, `tp08_tmin_official` and `tp08_wind10m`.
+Scoring keeps calibrated baselines, official products and Class-4 references separate.
 
-## Branches
-- **`main`**: Reproducible pure-CPU code, SHA-256-locked frozen models (`tp07_round1_frozen`, `tp07_ext_t2m`, `tp06_frozen`), compact zero-holdout causal history seed (`bundle/seed/`), and `.github/workflows/path_clite_v2_blind_test.yml`.
-- **`blind-test-ledger`**: Append-only immutable per-cutoff snapshots (`snapshots/<YYYYMMDD>_<CC>Z_<channel>_<mode>.parquet`), cryptographic SHA-256 hash-chain ledger (`ledger_chain.jsonl`), live forecast/observation stores (`live_forecasts_v2.parquet`, `live_obs_v2.parquet`), and rolling verification reports (`verification/`).
+## Reproducibility
 
-## Arrival-Time Cutoff Semantics
-- **Fast Channel** uses `T_cut = init_utc + 5h45m` (`05:45Z` / `17:45Z`), scheduled at `45 5,17 * * *`.
-- **Full Channel** uses `T_cut = init_utc + 10h00m` (`10:00Z` / `22:00Z`), scheduled at `0 10,22 * * *`.
-- **Pre-Cutoff Wave Harvesters**: Wave-aligned harvest crons collect upstream feeds within `<= 60 min` of publication (`live_wallclock_verified`) and hard-stop `30 s` before `T_cut`.
-- **Prospective Strict Mode**: Admits ONLY `missing_reason == "ok"`, `availability_tier == "live_wallclock_verified"`, `max(upstream_last_modified_utc, wall_clock_first_seen_utc) <= T_cut`, and `forecast_valid_time_utc > T_cut`.
-- **≥8-Week Winter Window**: Target prospective span `2026-12-25` through `2027-02-19+` (56+ calendar days); daily commits to `blind-test-ledger` prevent GitHub's 60-day schedule auto-disable and serve as independent third-party timestamps.
+The `main` branch contains the runner, pinned dependencies, workflow and causal history seed.
+`bundle/registry/model_registry.json` identifies the models. The artifact lock in
+`bundle/registry/artifact_lock.json` pins both stored and raw SHA-256 digests.
+The runner reads locked `.txt.gz` boosters in memory. Run
+`PYTHONPATH=src python -B -m path_clite_v2.cli audit-registry` to check the bundle.
+
+The `blind-test-ledger` branch holds immutable snapshots, observations, forecasts and rolling
+verification reports. Its append-only v1/v2 cryptographic ledger (`ledger_chain.jsonl`)
+links each entry to its predecessor by SHA-256. Upgrades preserve the v1 prefix and verify
+the entire chain against a trusted historical entry before deploying main.
+
+## Arrival-time cutoffs
+
+Fast seals run at 05:45 and 17:45 UTC. Full seals run at 10:00 and 22:00 UTC.
+Prospective scoring requires verified publication and receipt by the cutoff and a later
+forecast valid time. The winter target is 56 nonempty, verified prospective days from
+2026-12-25 through 2027-02-19 or later. Retrospective audits do not count toward this target.

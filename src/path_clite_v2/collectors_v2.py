@@ -37,12 +37,15 @@ import requests
 from scipy.spatial import cKDTree
 
 from tp07_eval.official_pp.collectors import (
+    AIFS_ENS_EXPECTED_PF_MEMBERS, ENSEMBLE_MEMBER_COUNTS, IFS_0P1_ENS_EXPECTED_PF_MEMBERS,
+    OPEN_METEO_DEFAULT_MODELS,
     fetch_dwd_mosmix,
     fetch_ecmwf_aifs_ens,
     fetch_ecmwf_ifs_0p1,
     fetch_naefs_bc,
     fetch_open_meteo_dem_ref,
     fetch_raw_nwp_comparators,
+    match_stations_to_mosmix,
     parse_noaa_idx_ranges,
     PayloadArrival,
     group_timestamp_columns,
@@ -68,6 +71,10 @@ from path_clite_v2.extrema import (
     required_extrema_substeps_for_model,
 )
 from path_clite_v2.schemas import (
+    CANONICAL_MODEL_ALIASES,
+    canonical_model_name,
+    valid_native_extrema,
+    expected_native_extrema_window as _expected_native_extrema_window,
     DEFAULT_EXTREMA_LEADS_V2,
     DEFAULT_LEADS_V2,
     LIVE_FORECASTS_V2_PK,
@@ -113,6 +120,15 @@ WAVE_MODEL_GROUPS: Final[dict[str, tuple[str, ...]]] = {
         "ecmwf_ifs_0p1",
     ),
 }
+
+_ECMWF_AUTHORITATIVE_MODELS: Final[frozenset[str]] = frozenset({
+    "ecmwf_aifs_single",
+    "ecmwf_ifs_hres",
+    "ecmwf_ifs_0p1_hres",
+    "ecmwf_aifs_ens_mean",
+    "ecmwf_aifs_ens_cf",
+    "ecmwf_ifs_0p1_ens_mean",
+})
 
 # Module-level cache for DWD ICON unstructured grid nearest indices
 _ICON_V1_GRID_CACHE: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -913,7 +929,7 @@ def import_m4_cached_forecasts(
         mos_set = {pair_mosmix_cycle_for_init(c) for c in cset if c.hour in (0, 12)}
         df = df.loc[df["forecast_init_time_utc"].isin(cset | mos_set)].copy()
     if models_filter is not None:
-        df = df.loc[df["model_name"].astype(str).isin(set(models_filter))].copy()
+        df = df.loc[df["model_name"].map(canonical_model_name).isin({canonical_model_name(m) for m in models_filter})].copy()
     return normalize_live_forecasts_v2_df(df)
 
 
@@ -928,6 +944,7 @@ def collect_cycle_forecasts_v2(
     include_open_meteo_class4: bool = False,
     import_m4_cache_if_available: bool = False,
     include_ifs_0p1_ens: bool = False,
+    include_ens_wind: bool = False,
     poll_until_utc: pd.Timestamp | str | None = None,
     poll_interval_s: float = 90.0,
     max_poll_s: float | None = None,
@@ -936,10 +953,17 @@ def collect_cycle_forecasts_v2(
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Harvest forecasts for one `00Z`/`12Z` cycle across official PP + raw NWP + 24h extrema sub-steps.
 
-    Supports bounded pre-cutoff polling (`poll_until_utc`, hard-stopping `120s` before `T_cut`) and
-    hardened `upsert_live_forecasts_v2()` (never overwriting `"ok"` rows, preserving earliest
-    `wall_clock_first_seen_utc`, always recomputing `effective_avail_utc` & `availability_tier`).
+    The report's `poll_deadline_utc` is the exclusive stop for starting fetches, 120s before
+    the earlier of `poll_until_utc` and start + `max_poll_s`. An in-flight batch is always
+    saved, even if it finishes inside that buffer. Without a deadline only one pass runs.
     """
+    poll_deadline = to_utc_ns(poll_until_utc) if poll_until_utc is not None else None
+    if max_poll_s is not None and float(max_poll_s) > 0:
+        cap_dl = utc_now() + pd.Timedelta(seconds=float(max_poll_s))
+        poll_deadline = cap_dl if poll_deadline is None else min(poll_deadline, cap_dl)
+    if poll_deadline is not None:
+        poll_deadline -= pd.Timedelta(seconds=120)
+
     cfg = paths or resolve_paths()
     stns = stations_df if stations_df is not None else load_v2_stations(cfg)
     init_ts = to_utc_ns(init_utc)
@@ -959,65 +983,196 @@ def collect_cycle_forecasts_v2(
             _, _ = upsert_live_forecasts_v2(m4_df, cfg.live_forecasts_path)
             cached_imported_rows = int(len(m4_df))
 
-    poll_deadline = to_utc_ns(poll_until_utc) if poll_until_utc is not None else None
-    if max_poll_s is not None and float(max_poll_s) > 0:
-        cap_dl = pd.Timestamp(utc_now() + pd.Timedelta(seconds=float(max_poll_s))).as_unit("ns")
-        poll_deadline = cap_dl if poll_deadline is None else min(poll_deadline, cap_dl)
+    station_ids = set(stns["station_id"].astype(str)) if "station_id" in stns else set()
+    mos_ids = station_ids
+    if "dwd_mosmix_l" in model_group and len(stns):
+        if "is_mosmix_exact" in stns:
+            mos_ids = set(stns.loc[stns["is_mosmix_exact"].fillna(False), "station_id"].astype(str))
+        elif {"station_id", "latitude", "longitude"} <= set(stns):
+            matched = match_stations_to_mosmix(stns, available_wmos=set(MOSMIX_24_EXACT_WMO_IDS))
+            mos_ids = set(matched["station_id"].astype(str))
+
+    # Read just the coverage columns once. Subsequent passes use the committed upsert result.
+    current = None
+    if resume and cfg.live_forecasts_path.is_file():
+        import pyarrow.parquet as pq
+
+        wanted_cols = [
+            *LIVE_FORECASTS_V2_PK, "missing_reason", "forecast_t2m_c", "fc_tmax_c", "fc_tmin_c",
+            "fc_extrema_window_hours", "upstream_last_modified_utc", "t2m_upstream_lm_utc", "extrema_upstream_lm_utc",
+            "extrema_first_seen_utc", "extrema_effective_avail_utc", "t2m_first_seen_utc", "wall_clock_first_seen_utc",
+            "fc_wind_ms", "wind_first_seen_utc", "wind_upstream_lm_utc", "wind_effective_avail_utc",
+            "wind_availability_tier", "availability_tier", "t2m_availability_tier", "extrema_availability_tier", "source", "n_members",
+        ]
+        avail_cols = set(pq.read_schema(cfg.live_forecasts_path).names)
+        current = pd.read_parquet(cfg.live_forecasts_path, columns=[c for c in wanted_cols if c in avail_cols])
+        if current["model_name"].isin(CANONICAL_MODEL_ALIASES).any():
+            # Persist the migration even when no network work remains.
+            current, _ = upsert_live_forecasts_v2(pd.DataFrame(), cfg.live_forecasts_path)
+        current["forecast_init_time_utc"] = to_utc_ns(current["forecast_init_time_utc"])
+        for ts_col in ("upstream_last_modified_utc", "t2m_upstream_lm_utc", "extrema_upstream_lm_utc"):
+            if ts_col in current:
+                current[ts_col] = to_utc_ns(current[ts_col])
+
     workers = max(1, min(int(max_workers), MAX_HTTP_THREADS))
     sess = build_http_session(ipv4_only=False, pool_maxsize=workers)
     ipv4_sess = build_http_session(ipv4_only=True, pool_maxsize=2)
 
     attempt_num = 0
+    last_valid_poll = last_successful_fetch = None
+    stopped_reason = "deadline_reached"
+    max_transient_retries = 3
+    transient_failures: dict[tuple[str, int], int] = {}
+    extrema_errors: list[dict[str, Any]] = []
+    requested: dict[tuple[str, pd.Timestamp, bool], set[int]] = {}
+    naefs_steps = {
+        model: set(required_extrema_substeps_for_model(model, ext_lead_list))
+        for model in ("naefs_bc_geavg", "naefs_bc_ge50pt")
+    }
     all_wind_audits: list[dict[str, Any]] = []
     model_logs: dict[str, Any] = {}
 
+    wind_required = {"ecmwf_aifs_ens_mean", "ecmwf_aifs_ens_cf"}
+    if include_ens_wind:
+        wind_required.add("ecmwf_ifs_0p1_ens_mean")
+
+    def _wind_complete(frame: pd.DataFrame) -> pd.Series:
+        if not {"fc_wind_ms", "wind_first_seen_utc"} <= set(frame):
+            return pd.Series(False, index=frame.index)
+        valid = np.isfinite(frame.fc_wind_ms) & frame.wind_first_seen_utc.notna()
+        if poll_deadline is not None:
+            for col in ("wind_upstream_lm_utc", "wind_effective_avail_utc"):
+                if col not in frame:
+                    return pd.Series(False, index=frame.index)
+                valid &= frame[col].notna()
+            if "wind_availability_tier" in frame:
+                valid &= frame.wind_availability_tier.eq("live_wallclock_verified")
+        return valid.fillna(False)
+
     def _existing_ok_leads(model_name: str, check_init: pd.Timestamp, *, require_extrema: bool = False) -> set[int]:
-        if not resume or not cfg.live_forecasts_path.is_file():
+        if current is None or current.empty:
             return set()
-        try:
-            cols = ["model_name", "forecast_init_time_utc", "forecast_lead_hours", "missing_reason"]
-            if require_extrema:
-                cols.append("fc_tmax_c")
-            cur = pd.read_parquet(cfg.live_forecasts_path, columns=cols)
-            cur["forecast_init_time_utc"] = to_utc_ns(cur["forecast_init_time_utc"])
-            m = (
-                (cur["model_name"].astype(str) == model_name)
-                & (cur["forecast_init_time_utc"] == check_init)
-                & (cur["missing_reason"].astype(str) == "ok")
+        mosmix = model_name == "dwd_mosmix_l"
+        expected_ids = mos_ids if mosmix else station_ids
+        expected_n = len(expected_ids)
+        mask = (
+            current["model_name"].eq(model_name)
+            & current["forecast_init_time_utc"].eq(check_init)
+            & current["missing_reason"].eq("ok")
+        )
+        if expected_ids:
+            mask &= current["station_id"].isin(expected_ids)
+        if require_extrema:
+            mask &= valid_native_extrema(current.loc[mask]).reindex(current.index, fill_value=False)
+        else:
+            if "forecast_t2m_c" not in current:
+                return set()
+            mask &= np.isfinite(current["forecast_t2m_c"])
+            if model_name in wind_required:
+                mask &= _wind_complete(current)
+            if model_name in ENSEMBLE_MEMBER_COUNTS:
+                if "n_members" not in current:
+                    return set()
+                mask &= current["n_members"].eq(ENSEMBLE_MEMBER_COUNTS[model_name]).fillna(False)
+            if poll_deadline is not None and model_name in _ECMWF_AUTHORITATIVE_MODELS:
+                lm_col = "t2m_upstream_lm_utc" if "t2m_upstream_lm_utc" in current else "upstream_last_modified_utc"
+                if lm_col in current:
+                    mask &= current[lm_col].notna()
+                if "upstream_last_modified_utc" in current:
+                    mask &= current["upstream_last_modified_utc"].notna()
+        counts = current.loc[mask].groupby("forecast_lead_hours")["station_id"].nunique()
+        return {int(h) for h in counts.index[counts >= max(1, expected_n)]}
+
+    def _deadline_exceeded(now: pd.Timestamp | None = None) -> bool:
+        return poll_deadline is not None and (now if now is not None else utc_now()) >= poll_deadline
+
+    def _pending_leads(
+        model: str, leads: Sequence[int], *, require_extrema: bool = False, check_init: pd.Timestamp = init_ts,
+    ) -> list[int]:
+        if not leads or (model == "dwd_mosmix_l" and not mos_ids):
+            return []
+        requested[(model, check_init, require_extrema)] = set(leads)
+        done = _existing_ok_leads(model, check_init, require_extrema=require_extrema) if resume else set()
+        tf_key_prefix = f"{model}:extrema" if require_extrema else model
+        return [
+            lead for lead in leads
+            if lead not in done and transient_failures.get((tf_key_prefix, lead), 0) <= max_transient_retries
+        ]
+
+    def _collect_batch(
+        batch_parts: list[pd.DataFrame], ext_step_errors: dict[tuple[str, int], str],
+        missing_responses: set[tuple[str, int]],
+    ) -> None:
+        """The caller commits partial batches on every deadline exit."""
+
+        def record_response(
+            frame: pd.DataFrame, points: Mapping[str, Sequence[int]],
+            blocks: Mapping[str, Sequence[int]], cycle: pd.Timestamp = init_ts,
+        ) -> None:
+            """Check every requested product, step and station, including omitted rows."""
+            rows = normalize_live_forecasts_v2_df(frame)
+            if not rows.empty:
+                batch_parts.append(rows)
+            groups = rows.loc[rows.forecast_init_time_utc.eq(cycle)].groupby(
+                ["model_name", "forecast_lead_hours"], sort=False,
             )
-            if require_extrema:
-                m = m & cur["fc_tmax_c"].notna()
-            return set(int(x) for x in cur.loc[m, "forecast_lead_hours"].unique())
-        except Exception:
-            return set()
+            for model in dict.fromkeys([*points, *blocks]):
+                ids = mos_ids if model == "dwd_mosmix_l" else station_ids
+                main = set(points.get(model, ()))
+                native = set(blocks.get(model, ()))
+                for step in sorted(main | native):
+                    key = (model, step)
+                    block = groups.get_group(key) if key in groups.indices else rows.iloc[:0]
+                    block = block.loc[block.station_id.isin(ids)]
+                    missing = not ids.issubset(block.station_id)
+                    ok = block.missing_reason.eq("ok")
+                    if step in main and (
+                        missing or (ok & ~np.isfinite(block.forecast_t2m_c)).any()
+                        or block.missing_reason.isin({"decode_error", "incomplete_ensemble"}).any()
+                        or (model in wind_required and (ok & ~_wind_complete(block)).any())
+                        or (model in ENSEMBLE_MEMBER_COUNTS and
+                            (ok & ~block.n_members.eq(ENSEMBLE_MEMBER_COUNTS[model]).fillna(False)).any())
+                        or (model == "dwd_mosmix_l" and not ok.all())
+                    ):
+                        missing_responses.add(key)
 
-    def _deadline_exceeded() -> bool:
-        return poll_deadline is not None and (poll_deadline - utc_now()).total_seconds() <= 120.0
-
-    def _pending_leads(model: str, leads: Sequence[int], *, require_extrema: bool = False) -> list[int]:
-        done = _existing_ok_leads(model, init_ts, require_extrema=require_extrema)
-        return [lead for lead in leads if lead not in done]
-
-    def _collect_batch(batch_parts: list[pd.DataFrame]) -> bool:
-        """Return whether to poll again. The caller flushes partial batches on every deadline exit."""
-        still_missing_404 = False
+                    if step not in native and model not in naefs_steps:
+                        continue
+                    errors = frame.attrs.get("step_errors") or {}
+                    reason = errors.get(key, errors.get(step))
+                    valid = valid_native_extrema(block)
+                    pair = np.isfinite(block[["fc_tmax_c", "fc_tmin_c"]])
+                    evidence = pair.any(axis=1) | block.fc_extrema_window_hours.notna()
+                    if model in naefs_steps and (reason or (ok & evidence & ~valid).any()):
+                        naefs_steps[model].add(step)
+                        requested.setdefault((model, cycle, True), set()).add(step)
+                        native.add(step)
+                    if step not in native:
+                        continue
+                    if not reason and not ok.all():
+                        reason = str(block.loc[~ok, "missing_reason"].iloc[0])
+                    if not reason and (missing or not pair.all().all()):
+                        reason = "partial_extrema"
+                    if not reason and not valid.all():
+                        expected = _expected_native_extrema_window(model, step)
+                        reason = ("invalid_extrema_group" if block.fc_extrema_window_hours.eq(expected).fillna(False).all()
+                                  else "invalid_extrema_window")
+                    if reason:
+                        ext_step_errors[key] = str(reason)
 
         # 1. DWD MOSMIX_L (causal cycle init - 3h; single <10KB KMZ per station covers all 247h incl. 12h TX/TN!)
         if "dwd_mosmix_l" in model_group and init_ts.hour in (0, 12):
             mos_cycle = pair_mosmix_cycle_for_init(init_ts)
-            # Build required valid_times: main leads + 12h extrema anchor leads (L-12, L)
-            mos_leads_needed = sorted(
-                set(lead_list) | {L - 12 for L in ext_lead_list if L - 12 >= 6} | set(ext_lead_list)
+            # MOSMIX leads are relative to the paired cycle three hours before init.
+            anchors = {h for lead in ext_lead_list for h in (lead - 12, lead)}
+            main_mos = _pending_leads("dwd_mosmix_l", [h + 3 for h in lead_list], check_init=mos_cycle)
+            ext_mos = _pending_leads(
+                "dwd_mosmix_l", [h + 3 for h in anchors], check_init=mos_cycle, require_extrema=True,
             )
-            done_mos = _existing_ok_leads("dwd_mosmix_l", mos_cycle)
-            mos_valid_times = [
-                pd.Timestamp(init_ts + pd.Timedelta(hours=lh)).as_unit("ns")
-                for lh in mos_leads_needed
-                if (lh + 3) not in done_mos
-            ]
+            mos_valid_times = [mos_cycle + pd.Timedelta(hours=h) for h in sorted(set(main_mos) | set(ext_mos))]
             if mos_valid_times:
                 if _deadline_exceeded():
-                    return False
+                    return
                 try:
                     df_mos = fetch_dwd_mosmix(
                         stns,
@@ -1028,13 +1183,14 @@ def collect_cycle_forecasts_v2(
                         max_workers=workers,
                         session=sess,
                     )
-                    if len(df_mos) > 0:
-                        batch_parts.append(normalize_live_forecasts_v2_df(df_mos))
-                        if (df_mos["missing_reason"] == "http_404_not_published").all():
-                            still_missing_404 = True
-                    model_logs["dwd_mosmix_l"] = {"rows": int(len(df_mos)), "mos_cycle": format_utc_iso(mos_cycle)}
                 except Exception as exc:
                     model_logs["dwd_mosmix_l"] = {"error": str(exc)}
+                    df_mos = pd.DataFrame()
+                    reason = "timeout" if isinstance(exc, (TimeoutError, requests.Timeout)) else "network_error"
+                    df_mos.attrs["step_errors"] = dict.fromkeys(ext_mos, reason)
+                else:
+                    model_logs["dwd_mosmix_l"] = {"rows": int(len(df_mos)), "mos_cycle": format_utc_iso(mos_cycle)}
+                record_response(df_mos, {"dwd_mosmix_l": main_mos}, {"dwd_mosmix_l": ext_mos}, mos_cycle)
 
         # 2. Raw NWP comparators. IFS and GFS have a second, independent extrema fetch.
         for rm in ("ecmwf_aifs_single", "ecmwf_ifs_hres", "noaa_gfs", "noaa_gefs_avg"):
@@ -1046,14 +1202,12 @@ def collect_cycle_forecasts_v2(
             want_main = _pending_leads(rm, main)
             if want_main:
                 if _deadline_exceeded():
-                    return False
+                    return
                 df_r = fetch_raw_nwp_comparators(
                     stns, init_ts, want_main, models=(rm,), max_workers=workers, session=sess
                 )
                 if len(df_r) > 0:
                     batch_parts.append(normalize_live_forecasts_v2_df(df_r))
-                    if (df_r["missing_reason"] == "http_404_not_published").any():
-                        still_missing_404 = True
             if not native:
                 model_logs[rm] = {"leads_queried": want_main}
                 continue
@@ -1061,15 +1215,14 @@ def collect_cycle_forecasts_v2(
             want_ext = _pending_leads(rm, sub_steps, require_extrema=True)
             if want_ext:
                 if _deadline_exceeded():
-                    return False
+                    return
                 if rm == "ecmwf_ifs_hres":
                     df_ext = fetch_ifs_extrema_steps(
                         stns, init_ts, want_ext, resolution="0p25", max_workers=workers, session=sess
                     )
                 else:
                     df_ext = fetch_gfs_extrema_blocks(stns, init_ts, want_ext, max_workers=workers, session=sess)
-                if len(df_ext) > 0:
-                    batch_parts.append(normalize_live_forecasts_v2_df(df_ext))
+                record_response(df_ext, {}, {rm: want_ext})
             log_key = "extrema_steps_queried" if rm == "ecmwf_ifs_hres" else "extrema_blocks_queried"
             model_logs[rm][log_key] = want_ext
 
@@ -1085,122 +1238,193 @@ def collect_cycle_forecasts_v2(
             want_l = _pending_leads(model, sorted(set(lead_list) | set(sub_steps)))
             if want_l:
                 if _deadline_exceeded():
-                    return False
+                    return
                 frame = fetch(stns, init_ts, want_l, max_workers=workers, session=sess)
                 if len(frame) > 0:
                     batch_parts.append(frame)
-                    if (frame["missing_reason"] == "http_404_not_published").any():
-                        still_missing_404 = True
             model_logs[model] = {"leads_queried": want_l}
 
-        # 6. Official PP: NAEFS BC (`geavg`, `ge50pt`, `gespr`)
+        # 6. NAEFS point products share a request batch, never a completion flag.
+        # NOMADS and the archive name the median (gemed) ge50pt.
         if "naefs_bc" in model_group:
-            sub_s = required_extrema_substeps_for_model("naefs_bc_geavg", ext_lead_list) if ext_lead_list else []
-            all_l = sorted(set(lead_list) | set(sub_s))
-            want_l = _pending_leads("naefs_bc_geavg", all_l)
-            if want_l:
+            pending: dict[str, set[int]] = {}
+            point_steps: dict[str, set[int]] = {}
+            native_steps: dict[str, set[int]] = {}
+            for model, steps in naefs_steps.items():
+                native_steps[model] = set(_pending_leads(model, sorted(steps), require_extrema=True))
+                point_steps[model] = set(_pending_leads(model, lead_list))
+                pending[model] = point_steps[model] | native_steps[model]
+            mean, median = pending["naefs_bc_geavg"], pending["naefs_bc_ge50pt"]
+            for leads_nf, stats in (
+                (mean & median, ("geavg", "ge50pt", "gespr")),
+                (mean - median, ("geavg", "gespr")),
+                (median - mean, ("ge50pt",)),
+            ):
+                if not leads_nf:
+                    continue
                 if _deadline_exceeded():
-                    return False
-                df_nf = fetch_naefs_bc(
-                    stns, init_ts, want_l, stats=("geavg", "ge50pt", "gespr"), max_workers=workers, session=sess
+                    return
+                frame = fetch_naefs_bc(
+                    stns, init_ts, sorted(leads_nf), stats=stats, max_workers=workers, session=sess
                 )
-                if len(df_nf) > 0:
-                    batch_parts.append(normalize_live_forecasts_v2_df(df_nf))
-                    if (df_nf["missing_reason"] == "http_404_not_published").any():
-                        still_missing_404 = True
-            model_logs["naefs_bc"] = {"leads_queried": want_l}
+                record_response(
+                    frame, {m: sorted(w & leads_nf) for m, w in point_steps.items()},
+                    {m: sorted(w & leads_nf) for m, w in native_steps.items()},
+                )
+            model_logs["naefs_bc"] = {"leads_queried": sorted(mean | median)}
 
         # 7. Official High-Res: ECMWF IFS 0.1° HRES (+ optional 3h/6h extrema steps)
         if "ecmwf_ifs_0p1" in model_group:
-            want_main = _pending_leads("ecmwf_ifs_0p1_hres", lead_list)
-            if want_main:
+            hres, ens = "ecmwf_ifs_0p1_hres", "ecmwf_ifs_0p1_ens_mean"
+            want_main = _pending_leads(hres, lead_list)
+            want_ens = _pending_leads(ens, lead_list) if include_ifs_0p1_ens else []
+            query = sorted(set(want_main) | set(want_ens))
+            if query:
                 if _deadline_exceeded():
-                    return False
+                    return
                 df_i01 = fetch_ecmwf_ifs_0p1(
-                    stns,
-                    init_ts,
-                    want_main,
-                    include_ens=include_ifs_0p1_ens,
-                    fetch_orography=False,
-                    max_workers=workers,
-                    session=sess,
+                    stns, init_ts, query, include_ens=bool(want_ens), fetch_orography=False,
+                    expected_pf_members=IFS_0P1_ENS_EXPECTED_PF_MEMBERS, include_ens_wind=include_ens_wind,
+                    max_workers=workers, session=sess,
                 )
-                if len(df_i01) > 0:
-                    batch_parts.append(normalize_live_forecasts_v2_df(df_i01))
-                    if (df_i01["missing_reason"] == "http_404_not_published").any():
-                        still_missing_404 = True
-            model_logs["ecmwf_ifs_0p1"] = {"main_queried": want_main}
-            # IFS 0p1 publishes ~+9.6h (full channel only, where valid <= init+10h excludes 3/6/9h sub-steps),
-            # so Day-1 (L=24h) cannot pass the full-channel post-valid guard; fetch usable L >= 48h (48, 72h)
-            # native 3h/6h mx2t3/mn2t3 sub-steps instead (0 wasted Range-GETs on unusable 3..9h steps)!
-            i01_ext = [L for L in ext_lead_list if L >= 48]
+                record_response(df_i01, {hres: want_main, ens: want_ens}, {})
+            model_logs["ecmwf_ifs_0p1"] = {"main_queried": want_main, "ens_queried": want_ens}
+            # At the full cutoff (+10h), the 24h target includes already-valid 3/6/9h steps.
+            # The 12Z 36h target starts at step 15 and is usable in full.
+            i01_ext = [L for L in ext_lead_list if L >= 36]
             sub_s = required_extrema_substeps_for_model("ecmwf_ifs_0p1_hres", i01_ext) if i01_ext else []
             want_ext = _pending_leads("ecmwf_ifs_0p1_hres", sub_s, require_extrema=True)
             if want_ext:
                 if _deadline_exceeded():
-                    return False
+                    return
                 df_i01x = fetch_ifs_extrema_steps(
                     stns, init_ts, want_ext, resolution="0p1", max_workers=workers, session=sess
                 )
-                if len(df_i01x) > 0:
-                    batch_parts.append(normalize_live_forecasts_v2_df(df_i01x))
+                record_response(df_i01x, {}, {hres: want_ext})
             model_logs["ecmwf_ifs_0p1"]["extrema_steps_queried"] = want_ext
 
         # 8. Official AI Ensemble: ECMWF AIFS-ENS (51 members x 3 fields -> query canonical leads for fast CI budget)
         if "ecmwf_aifs_ens" in model_group:
-            want_l = _pending_leads("ecmwf_aifs_ens_mean", lead_list)
+            mean, control = "ecmwf_aifs_ens_mean", "ecmwf_aifs_ens_cf"
+            want_mean = _pending_leads(mean, lead_list)
+            want_cf = _pending_leads(control, lead_list)
+            want_l = sorted(set(want_mean) | set(want_cf))
             if want_l:
                 if _deadline_exceeded():
-                    return False
+                    return
                 df_ae = fetch_ecmwf_aifs_ens(
-                    stns, init_ts, want_l, fetch_orography=False, max_workers=workers, session=sess
+                    stns, init_ts, want_l, fetch_orography=False, max_workers=workers, session=sess,
+                    expected_pf_members=AIFS_ENS_EXPECTED_PF_MEMBERS,
                 )
-                if len(df_ae) > 0:
-                    batch_parts.append(normalize_live_forecasts_v2_df(df_ae))
-                    if (df_ae["missing_reason"] == "http_404_not_published").any():
-                        still_missing_404 = True
+                record_response(df_ae, {mean: want_mean, control: want_cf}, {})
             model_logs["ecmwf_aifs_ens"] = {"leads_queried": want_l}
 
         # 9. Strictly Segregated Class-4 Open-Meteo DEM Ref (non-fatal on HTTP 429!)
         if include_open_meteo_class4:
-            want_om = _pending_leads("open_meteo_dem_ecmwf_ifs025", lead_list)
-            if want_om:
+            by_leads: dict[tuple[int, ...], list[str]] = {}
+            for name in OPEN_METEO_DEFAULT_MODELS:
+                wanted = _pending_leads(f"open_meteo_dem_{name}", lead_list)
+                if wanted:
+                    by_leads.setdefault(tuple(wanted), []).append(name)
+            for leads_om, names in by_leads.items():
                 if _deadline_exceeded():
-                    return False
+                    return
                 try:
-                    df_om = fetch_open_meteo_dem_ref(stns, init_ts, want_om, session=ipv4_sess)
-                    if len(df_om) > 0:
-                        batch_parts.append(normalize_live_forecasts_v2_df(df_om))
+                    df_om = fetch_open_meteo_dem_ref(stns, init_ts, list(leads_om), models=names, session=ipv4_sess)
+                except Exception as exc:
+                    model_logs["open_meteo_dem_ref"] = {"non_fatal_error": str(exc)}
+                    df_om = pd.DataFrame()
+                else:
                     model_logs["open_meteo_dem_ref"] = {
                         "rows": int(len(df_om)),
                         "reasons": sorted(set(df_om["missing_reason"].astype(str))) if len(df_om) else [],
                     }
-                except Exception as exc:
-                    model_logs["open_meteo_dem_ref"] = {"non_fatal_error": str(exc)}
-
-        return still_missing_404
+                record_response(df_om, {f"open_meteo_dem_{m}": leads_om for m in names}, {})
 
     try:
-        while not _deadline_exceeded():
+        while True:
+            poll_started = utc_now()
+            if _deadline_exceeded(poll_started):
+                break
             attempt_num += 1
+            last_valid_poll = poll_started
+            requested.clear()
             batch_parts: list[pd.DataFrame] = []
-            still_missing_404 = _collect_batch(batch_parts)
+            ext_step_errors: dict[tuple[str, int], str] = {}
+            missing_responses: set[tuple[str, int]] = set()
+            _collect_batch(batch_parts, ext_step_errors, missing_responses)
 
+            still_missing_404 = False
+            still_retryable_transient = False
             if batch_parts:
                 batch_df = pd.concat(batch_parts, axis=0, ignore_index=True)
+                if batch_df["missing_reason"].eq("ok").any():
+                    last_successful_fetch = utc_now()
                 batch_df, w_audit = clamp_wind_non_negative(batch_df)
                 all_wind_audits.append(w_audit)
-                _, _ = upsert_live_forecasts_v2(batch_df, cfg.live_forecasts_path)
+                current, _ = upsert_live_forecasts_v2(
+                    batch_df, cfg.live_forecasts_path, repair_windowless_extrema=True,
+                )
 
-            # Bounded pre-cutoff polling loop (hard-stops >= 120s before T_cut)
-            if poll_deadline is None or not still_missing_404:
+                reasons = batch_df["missing_reason"]
+                still_missing_404 = bool((reasons.eq("http_404_not_published") & batch_df.model_name.ne("dwd_mosmix_l")).any())
+                unverified_ecmwf_fallback = (
+                    batch_df["model_name"].isin(_ECMWF_AUTHORITATIVE_MODELS)
+                    & batch_df["missing_reason"].eq("ok")
+                    & (
+                        batch_df["upstream_last_modified_utc"].isna()
+                        | (batch_df["forecast_t2m_c"].notna() & batch_df["t2m_upstream_lm_utc"].isna())
+                        | (batch_df["fc_tmax_c"].notna() & batch_df["extrema_upstream_lm_utc"].isna())
+                    )
+                )
+                transient = reasons.isin({"timeout", "network_error", "http_429_rate_limited"}) | unverified_ecmwf_fallback
+                # Budget retries per lead so a continuing 404 elsewhere cannot retry a timeout forever.
+                failures = batch_df.loc[transient, ["model_name", "forecast_lead_hours"]]
+                missing_responses.update(failures.itertuples(index=False, name=None))
+
+            for key in missing_responses:
+                transient_failures[key] = transient_failures.get(key, 0) + 1
+                still_retryable_transient |= transient_failures[key] <= max_transient_retries
+
+            for (m_name, step_h), err_reason in ext_step_errors.items():
+                extrema_errors.append({"attempt": attempt_num, "model": m_name, "step": step_h, "reason": err_reason})
+                if err_reason == "http_404_not_published" and m_name != "dwd_mosmix_l":
+                    still_missing_404 = True
+                elif m_name == "dwd_mosmix_l" or err_reason in {
+                    "timeout", "network_error", "http_429_rate_limited", "partial_extrema",
+                    "invalid_extrema_window", "invalid_extrema_group", "decode_error", "missing_extrema_param",
+                }:
+                    ekey = (f"{m_name}:extrema", int(step_h))
+                    transient_failures[ekey] = transient_failures.get(ekey, 0) + 1
+                    still_retryable_transient |= transient_failures[ekey] <= max_transient_retries
+
+            if poll_deadline is None:
+                stopped_reason = "single_pass"
                 break
-            now_ts = utc_now()
-            rem_s = (poll_deadline - now_ts).total_seconds()
-            if rem_s <= 120.0:
+            if _deadline_exceeded():
                 break
-            sleep_s = min(float(poll_interval_s), rem_s - 120.0)
-            time.sleep(sleep_s)
+            complete = all(
+                leads_needed <= _existing_ok_leads(model, cycle, require_extrema=ext)
+                for (model, cycle, ext), leads_needed in requested.items()
+            )
+            if complete:
+                stopped_reason = "all_complete"
+                break
+            if not still_missing_404 and not still_retryable_transient:
+                stopped_reason = (
+                    "max_transient_retries_exhausted"
+                    if any(n > max_transient_retries for n in transient_failures.values())
+                    else "no_retryable_missing"
+                )
+                break
+
+            sleep_s = float(poll_interval_s)
+            if still_missing_404 and "ecmwf_aifs_single" in model_group and _existing_ok_leads("ecmwf_aifs_single", init_ts):
+                sleep_s = min(sleep_s, 20.0)
+            remaining_s = (poll_deadline - utc_now()).total_seconds()
+            if remaining_s <= 0:
+                break
+            time.sleep(min(sleep_s, remaining_s))
     finally:
         sess.close()
         ipv4_sess.close()
@@ -1217,6 +1441,12 @@ def collect_cycle_forecasts_v2(
         "leads_requested": lead_list,
         "extrema_leads_requested": ext_lead_list,
         "poll_attempts": attempt_num,
+        "status": "missed_schedule_slot" if attempt_num == 0 else "polled",
+        "extrema_step_errors": extrema_errors,
+        "last_valid_poll_utc": format_utc_iso(last_valid_poll),
+        "last_successful_fetch_utc": format_utc_iso(last_successful_fetch),
+        "poll_deadline_utc": format_utc_iso(poll_deadline),
+        "stopped_reason": stopped_reason,
         "m4_cached_imported_rows": cached_imported_rows,
         "wind_clipped_count": total_clipped,
         "wind_audits": all_wind_audits,

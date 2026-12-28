@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Final, Mapping, Sequence
+from typing import Any, Final, Iterator, Mapping, Sequence
 
 import lightgbm as lgb
 import numpy as np
@@ -40,13 +41,12 @@ from tp07.common.constants import (
     TP06_PRIOR_WEIGHTS_ARRAY,
 )
 from tp07.data.history import compute_tp06_equal_weight_history
-from tp07.gate1.evaluate import compute_directory_sha256_bundle
 from tp07.models.adaptive_lapse import AdaptiveLapsePrior
 from tp07.models.dual_head import TP07DualHeadModel
 
 from tp07_eval.common.config import BIG3_MODELS
 from tp07_eval.ext_t2m.calibration_ext import compute_ewma_tier_t3a_ext
-from tp07_eval.ext_t2m.diurnal_lapse import DEFAULT_DIURNAL_PRIOR_FILENAME, DiurnalAdaptiveLapsePrior
+from tp07_eval.ext_t2m.diurnal_lapse import DiurnalAdaptiveLapsePrior
 from tp07_eval.ext_t2m.diurnal_model import TP07ExtT2mModel
 from tp07_eval.fair_baseline.calibration import (
     EWMA_ALPHA_K,
@@ -57,6 +57,11 @@ from tp07_eval.fair_baseline.calibration import (
     apply_adaptive_lapse_tier_t2,
 )
 
+from path_clite_v2.artifact_store import (
+    FrozenArtifactStore,
+    ModelIntegrityError as StoreModelIntegrityError,
+    _under as _join,
+)
 from path_clite_v2.feature_bridge import HORIZON_COLS_36
 from path_clite_v2.schemas import (
     FROZEN_DIURNAL_PRIOR_SHA256,
@@ -68,7 +73,6 @@ from path_clite_v2.schemas import (
     FROZEN_V04_LEGACY_SHA256,
     ModelIntegrityError,
     RegimeRoutingViolationError,
-    compute_file_sha256,
     is_hard_cold_start_station,
     to_utc_ns,
 )
@@ -89,32 +93,57 @@ def canonical_spec_sha256(spec: Mapping[str, Any]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def verify_file_map_sha256(artifact_dir: Path | str, expected_map: Mapping[str, str]) -> str:
-    base = Path(artifact_dir)
-    if not expected_map:
-        raise ModelIntegrityError(f"Empty expected SHA-256 map for {base}")
-    verified: dict[str, str] = {}
-    for rel in sorted(expected_map.keys()):
-        exp = str(expected_map[rel]).strip().lower()
-        fp = base / rel
-        if not fp.is_file():
-            raise ModelIntegrityError(f"Missing locked artifact file: {fp}")
-        act = compute_file_sha256(fp).lower()
-        if act != exp:
-            raise ModelIntegrityError(f"SHA-256 mismatch for {fp}: actual={act} != expected={exp}")
-        verified[rel] = act
-    if len(verified) == 1:
-        return next(iter(verified.values()))
-    txt = "".join(f"{k}:{v}\n" for k, v in sorted(verified.items()))
-    return hashlib.sha256(txt.encode("utf-8")).hexdigest()
+@contextmanager
+def _legacy_integrity_errors() -> Iterator[None]:
+    """Expose the exact legacy exception type at adapter boundaries."""
+    try:
+        yield
+    except StoreModelIntegrityError as exc:
+        raise ModelIntegrityError(str(exc)) from exc
 
 
-def _causal_history(history_df: pd.DataFrame, query: pd.DataFrame) -> pd.DataFrame:
+@_legacy_integrity_errors()
+def verify_file_map_sha256(
+    artifact_dir: Path | str,
+    expected_map: Mapping[str, str],
+    *,
+    artifact_store: FrozenArtifactStore | None = None,
+    prefix: str = "",
+) -> str:
+    store = artifact_store or FrozenArtifactStore.from_directory(artifact_dir)
+    return store.verify_file_map(prefix, expected_map)
+
+
+def _check_model_files(store: FrozenArtifactStore, prefix: str, *, frozen_manifest: bool = False) -> None:
+    """Reject extra files even when a directory has no lock or includes hidden files."""
+    manifest = store.read_verified_json(_join(prefix, "manifest.json"))
+    allowed = {"manifest.json", "SHA256SUMS", *manifest["file_sha256"]}
+    if frozen_manifest:
+        allowed.add("frozen_manifest.json")
+    extra = set(store.list_logical_files(prefix)) - {_join(prefix, rel) for rel in allowed}
+    if extra:
+        raise ModelIntegrityError(f"Unexpected frozen model files: {sorted(extra)}")
+
+
+def _causal_history(history_df: pd.DataFrame | None, query: pd.DataFrame) -> pd.DataFrame:
     """Keep only possible donors. History routines apply the exact lag per query."""
+    if history_df is None or len(history_df) == 0:
+        h = history_df.copy() if history_df is not None else pd.DataFrame(
+            columns=["station_id", "forecast_init_time", "forecast_valid_time"]
+        )
+        for col in ("forecast_init_time", "forecast_valid_time"):
+            h[col] = (
+                to_utc_ns(h[col])
+                if col in h.columns
+                else pd.Series([], dtype="datetime64[ns, UTC]")
+            )
+        if "station_id" not in h.columns:
+            h["station_id"] = pd.Series([], dtype="object")
+        return h
     stations = history_df["station_id"].astype(str)
     latest = query["forecast_init_time"].max()
     valid = to_utc_ns(history_df["forecast_valid_time"])
-    keep = ~stations.map(is_hard_cold_start_station) & (valid <= latest)
+    keep = ~stations.map(is_hard_cold_start_station).astype(bool) & (valid <= latest)
     if "obs_first_seen_utc" in history_df:
         keep &= to_utc_ns(history_df["obs_first_seen_utc"]) <= latest
     h = history_df.loc[keep].copy()
@@ -176,8 +205,12 @@ class TP07ShadowAdapter:
         expected_dual_head_sha256: str = FROZEN_TP07_DUAL_HEAD_BUNDLE_SHA256,
         expected_dir_bundle_sha256: str | None = FROZEN_TP07_DIR_BUNDLE_SHA256,
         num_threads: int = 2,
+        artifact_store: FrozenArtifactStore | None = None,
+        artifact_prefix: str = "",
     ) -> None:
         self.model_dir = Path(model_dir)
+        self._store = artifact_store or FrozenArtifactStore.from_directory(self.model_dir)
+        self._prefix = artifact_prefix
         self.model_tag = str(model_tag)
         self.expected_dual_head_sha256 = str(expected_dual_head_sha256).lower()
         self.expected_dir_bundle_sha256 = (
@@ -188,41 +221,25 @@ class TP07ShadowAdapter:
         self.dir_bundle_sha256: str = ""
         self.model: TP07DualHeadModel = self._load_and_verify()
 
+    @_legacy_integrity_errors()
     def verify_integrity(self) -> dict[str, str]:
-        manifest_p = self.model_dir / "manifest.json"
-        if not manifest_p.is_file():
-            raise ModelIntegrityError(f"Missing manifest.json in {self.model_dir}")
-        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
-        file_sha = manifest.get("file_sha256") or {}
-        if not file_sha:
-            raise ModelIntegrityError(f"Empty file_sha256 in {manifest_p}")
-
-        for rel, exp_h in sorted(file_sha.items()):
-            fp = self.model_dir / rel
-            if not fp.is_file():
-                raise ModelIntegrityError(f"Missing frozen TP-0.7 model file: {fp}")
-            act_h = compute_file_sha256(fp)
-            if act_h != str(exp_h).lower():
-                raise ModelIntegrityError(f"TP-0.7 file tampered ({rel}): actual={act_h} != expected={exp_h}")
-
-        # Recompute canonical 13-file dual_head bundle SHA-256
-        lines = "".join(f"{sha}  {rel}\n" for rel, sha in sorted(file_sha.items()))
-        recomputed_13 = hashlib.sha256(lines.encode("utf-8")).hexdigest()
+        recomputed_13 = self._store.compute_manifest_file_sha256(self._prefix)
         if recomputed_13 != self.expected_dual_head_sha256:
             raise ModelIntegrityError(
                 f"TP-0.7 13-file dual_head_bundle_sha256 mismatch: "
                 f"actual={recomputed_13} != expected={self.expected_dual_head_sha256}"
             )
 
+        frozen = self._store.exists(_join(self._prefix, "frozen_manifest.json"))
+        _check_model_files(self._store, self._prefix, frozen_manifest=frozen)
         dir_bundle = recomputed_13
-        if (self.model_dir / "frozen_manifest.json").is_file():
-            dir_bundle_actual = str(compute_directory_sha256_bundle(self.model_dir)["bundle_sha256"]).lower()
-            if self.expected_dir_bundle_sha256 is not None and dir_bundle_actual != self.expected_dir_bundle_sha256:
+        if frozen:
+            dir_bundle = self._store.compute_dir_bundle_sha256(self._prefix)
+            if self.expected_dir_bundle_sha256 is not None and dir_bundle != self.expected_dir_bundle_sha256:
                 raise ModelIntegrityError(
                     f"TP-0.7 16-file dir_bundle_sha256 mismatch: "
-                    f"actual={dir_bundle_actual} != expected={self.expected_dir_bundle_sha256}"
+                    f"actual={dir_bundle} != expected={self.expected_dir_bundle_sha256}"
                 )
-            dir_bundle = dir_bundle_actual
 
         self.dual_head_bundle_sha256 = recomputed_13
         self.dir_bundle_sha256 = dir_bundle
@@ -234,7 +251,9 @@ class TP07ShadowAdapter:
     def _load_and_verify(self) -> TP07DualHeadModel:
         self.verify_integrity()
         try:
-            return TP07DualHeadModel.load(self.model_dir, verify_sha256=True, num_threads=self.num_threads)
+            return TP07DualHeadModel.load_from_store(
+                self._store, self._prefix, verify_sha256=True, num_threads=self.num_threads
+            )
         except Exception as exc:
             raise ModelIntegrityError(f"TP07DualHeadModel.load failed for {self.model_dir}: {exc}") from exc
 
@@ -289,40 +308,35 @@ class TP07ExtT2mShadowAdapter:
         model_tag: str = "tp07_ext_t2m",
         expected_bundle_sha256: str = FROZEN_TP07_EXT_T2M_BUNDLE_SHA256,
         num_threads: int = 2,
+        artifact_store: FrozenArtifactStore | None = None,
+        artifact_prefix: str = "",
     ) -> None:
         self.model_dir = Path(model_dir)
+        self._store = artifact_store or FrozenArtifactStore.from_directory(self.model_dir)
+        self._prefix = artifact_prefix
         self.model_tag = str(model_tag)
         self.expected_bundle_sha256 = str(expected_bundle_sha256).lower()
         self.num_threads = max(1, min(int(num_threads), 2))
         self.bundle_sha256: str = ""
         self.model: TP07ExtT2mModel = self._load_and_verify()
 
+    @_legacy_integrity_errors()
     def verify_integrity(self) -> str:
-        manifest_p = self.model_dir / "manifest.json"
-        if not manifest_p.is_file():
-            raise ModelIntegrityError(f"Missing manifest.json in {self.model_dir}")
-        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
-        file_sha = manifest.get("file_sha256") or {}
-        for rel, exp_h in sorted(file_sha.items()):
-            fp = self.model_dir / rel
-            if not fp.is_file():
-                raise ModelIntegrityError(f"Missing TP07ExtT2m model file: {fp}")
-            act_h = compute_file_sha256(fp)
-            if act_h != str(exp_h).lower():
-                raise ModelIntegrityError(f"TP07ExtT2m file tampered ({rel}): actual={act_h} != expected={exp_h}")
-        digest_lines = "\n".join(f"{h}  {rel}" for rel, h in sorted(file_sha.items())) + "\n"
-        recomputed = hashlib.sha256(digest_lines.encode("utf-8")).hexdigest()
+        recomputed = self._store.compute_manifest_file_sha256(self._prefix)
         if recomputed != self.expected_bundle_sha256:
             raise ModelIntegrityError(
                 f"TP07ExtT2m bundle_sha256 mismatch: actual={recomputed} != expected={self.expected_bundle_sha256}"
             )
+        _check_model_files(self._store, self._prefix)
         self.bundle_sha256 = recomputed
         return recomputed
 
     def _load_and_verify(self) -> TP07ExtT2mModel:
         self.verify_integrity()
         try:
-            return TP07ExtT2mModel.load(self.model_dir, verify_sha256=True, num_threads=self.num_threads)
+            return TP07ExtT2mModel.load_from_store(
+                self._store, self._prefix, verify_sha256=True, num_threads=self.num_threads
+            )
         except Exception as exc:
             raise ModelIntegrityError(f"TP07ExtT2mModel.load failed for {self.model_dir}: {exc}") from exc
 
@@ -370,6 +384,20 @@ class TP07ExtT2mShadowAdapter:
 # ---------------------------------------------------------------------------
 
 
+def _prior_source(
+    store: FrozenArtifactStore | None,
+    prefix: str,
+    logical_path: str | None,
+    path: Path | str | None,
+) -> tuple[FrozenArtifactStore, str]:
+    if store is not None and logical_path is not None:
+        return store, _join(prefix, logical_path)
+    if path is None:
+        raise ValueError("Provide a prior path or an artifact store and logical path")
+    local = Path(path)
+    return FrozenArtifactStore.from_directory(local.parent), local.name
+
+
 class FairCalSingleModelAdapter:
     """Live Fair Calibrated Single-Model Baselines (`separate_valid_hours=True`, `hl=21d, lag=14d, alpha_k=3.0`).
 
@@ -380,34 +408,37 @@ class FairCalSingleModelAdapter:
       `fair_cal_diurnal_aifs`, `fair_cal_diurnal_ifs`, `fair_cal_diurnal_gfs`, `fair_cal_diurnal_eqw_big3`
     """
 
+    @_legacy_integrity_errors()
     def __init__(
         self,
         *,
-        prior_path: Path | str,
+        prior_path: Path | str | None = None,
         diurnal_prior_path: Path | str | None = None,
         expected_prior_sha256: str = FROZEN_TP07_PRIOR_SHA256,
         expected_diurnal_prior_sha256: str = FROZEN_DIURNAL_PRIOR_SHA256,
+        artifact_store: FrozenArtifactStore | None = None,
+        artifact_prefix: str = "",
+        prior_logical_path: str | None = None,
+        diurnal_prior_logical_path: str | None = None,
     ) -> None:
-        self.prior_path = Path(prior_path)
-        p_sha = compute_file_sha256(self.prior_path)
-        if p_sha != str(expected_prior_sha256).lower():
-            raise ModelIntegrityError(
-                f"Frozen AdaptiveLapsePrior SHA-256 mismatch: actual={p_sha} != expected={expected_prior_sha256}"
-            )
-        self.prior_sha256 = p_sha
-        self.prior = AdaptiveLapsePrior.load(self.prior_path)
+        store, path = _prior_source(artifact_store, artifact_prefix, prior_logical_path, prior_path)
+        self.prior_path = Path(prior_path) if prior_path is not None else store.models_root / path
+        self.prior_sha256 = store.verify_file_map("", {path: expected_prior_sha256})
+        self.prior = AdaptiveLapsePrior.from_dict(store.read_verified_json(path))
+        self.prior.artifact_sha256_ = self.prior_sha256
 
         self.diurnal_prior: DiurnalAdaptiveLapsePrior | None = None
         self.diurnal_prior_sha256: str | None = None
-        if diurnal_prior_path is not None and Path(diurnal_prior_path).is_file():
-            dp = Path(diurnal_prior_path)
-            dp_sha = compute_file_sha256(dp)
-            if dp_sha != str(expected_diurnal_prior_sha256).lower():
-                raise ModelIntegrityError(
-                    f"Frozen DiurnalAdaptiveLapsePrior SHA-256 mismatch: actual={dp_sha} != expected={expected_diurnal_prior_sha256}"
-                )
-            self.diurnal_prior_sha256 = dp_sha
-            self.diurnal_prior = DiurnalAdaptiveLapsePrior.load(dp)
+        if diurnal_prior_path is not None or diurnal_prior_logical_path is not None:
+            store, path = _prior_source(
+                artifact_store, artifact_prefix, diurnal_prior_logical_path, diurnal_prior_path
+            )
+            # A local diurnal prior was optional. An explicitly requested locked one must verify.
+            if diurnal_prior_logical_path is None and not store.exists(path):
+                return
+            self.diurnal_prior_sha256 = store.verify_file_map("", {path: expected_diurnal_prior_sha256})
+            self.diurnal_prior = DiurnalAdaptiveLapsePrior.from_dict(store.read_verified_json(path))
+            self.diurnal_prior.artifact_sha256_ = self.diurnal_prior_sha256
 
     def predict(
         self,
@@ -637,8 +668,18 @@ def _compute_legacy_adapt_lapse(live_wide: pd.DataFrame) -> np.ndarray:
 class LegacyComparatorBundle:
     """Runs legacy `adapt_lapse`, `fixed_cal` (`separate_valid_hours=True`), `tp06_d100` (existing-only guarded), and fixed-solar `v04_legacy`."""
 
-    def __init__(self, tp06_outputs_dir: Path | str, *, num_threads: int = 2) -> None:
+    @_legacy_integrity_errors()
+    def __init__(
+        self,
+        tp06_outputs_dir: Path | str,
+        *,
+        num_threads: int = 2,
+        artifact_store: FrozenArtifactStore | None = None,
+        artifact_prefix: str = "",
+    ) -> None:
         self.tp06_outputs_dir = Path(tp06_outputs_dir)
+        self._store = artifact_store or FrozenArtifactStore.from_directory(self.tp06_outputs_dir)
+        self._prefix = artifact_prefix
         self.num_threads = max(1, min(int(num_threads), 2))
 
         self.adapt_lapse_sha256 = canonical_spec_sha256(
@@ -648,25 +689,30 @@ class LegacyComparatorBundle:
             {"adapter": "fixed_cal_v2_sep_vh", "gamma": float(FIXED_LAPSE_GAMMA), "window_days": 120, "lag_days": 14}
         )
 
-        # Verify & load TP06 D100 boosters if artifacts exist
+        locked = self._store.lock_path is not None
+
+        # Verify & load TP06 D100 boosters (fail-closed on locked store or partial standalone ensemble)
         self.d100_sha256: str | None = None
         self._d100_boosters: list[lgb.Booster] = []
-        if all((self.tp06_outputs_dir / fn).is_file() for fn in FROZEN_TP06_D100_SHA256):
-            self.d100_sha256 = verify_file_map_sha256(self.tp06_outputs_dir, FROZEN_TP06_D100_SHA256)
-            for fn in sorted(FROZEN_TP06_D100_SHA256.keys()):
-                self._d100_boosters.append(lgb.Booster(model_file=str(self.tp06_outputs_dir / fn)))
+        d100_present = [fn for fn in FROZEN_TP06_D100_SHA256 if self._store.exists(_join(self._prefix, fn))]
+        if locked or d100_present:
+            self.d100_sha256 = self._store.verify_file_map(self._prefix, FROZEN_TP06_D100_SHA256)
+            for fn in sorted(FROZEN_TP06_D100_SHA256):
+                self._d100_boosters.append(
+                    self._store.load_booster(_join(self._prefix, fn), num_threads=self.num_threads)
+                )
 
-        # Verify & load V04 legacy weights if artifact exists
+        # Verify & load V04 legacy weights (fail-closed on locked store or present artifact)
         self.v04_sha256: str | None = None
         self._v04_states: list[dict[str, np.ndarray]] = []
-        if all((self.tp06_outputs_dir / fn).is_file() for fn in FROZEN_V04_LEGACY_SHA256):
-            self.v04_sha256 = verify_file_map_sha256(self.tp06_outputs_dir, FROZEN_V04_LEGACY_SHA256)
-            wpath = self.tp06_outputs_dir / "legacy_weights.npz"
-            with np.load(wpath, allow_pickle=False) as wf:
-                for j in range(2):
-                    pref = f"s{j}__B111__"
-                    st = {k[len(pref) :]: wf[k].astype(np.float32) for k in wf.files if k.startswith(pref)}
-                    self._v04_states.append(st)
+        v04_present = [fn for fn in FROZEN_V04_LEGACY_SHA256 if self._store.exists(_join(self._prefix, fn))]
+        if locked or v04_present:
+            self.v04_sha256 = self._store.verify_file_map(self._prefix, FROZEN_V04_LEGACY_SHA256)
+            weights = self._store.load_npz(_join(self._prefix, "legacy_weights.npz"))
+            for j in range(2):
+                pref = f"s{j}__B111__"
+                st = {k[len(pref) :]: v.astype(np.float32) for k, v in weights.items() if k.startswith(pref)}
+                self._v04_states.append(st)
 
     def predict_d100_strict(
         self,
@@ -728,7 +774,7 @@ class LegacyComparatorBundle:
         ]
         if "obs_first_seen_utc" in h:
             keep.append("obs_first_seen_utc")
-        comb = pd.concat([h[keep], q.reindex(columns=keep)], axis=0, ignore_index=True)
+        comb = pd.concat([h.reindex(columns=keep), q.reindex(columns=keep)], axis=0, ignore_index=True)
         is_q = comb["_leg_is_q"].to_numpy(dtype=bool)
         locked_comb = np.asarray([is_hard_cold_start_station(s) for s in comb["station_id"].astype(str)], dtype=bool)
         comb.loc[locked_comb, "observation_value"] = np.nan

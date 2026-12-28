@@ -17,8 +17,10 @@ on:
     - cron: '25 20 * * *'   # 12Z Wave 4 pre-Full harvest (late CMA GRAPES ~21:27Z + polls IFS 0.1 no later than 21:58:00Z)
 
     # Four daily seals. The CLI waits for the first full second after cutoff.
-    - cron: '45 5,17 * * *'  # 00Z & 12Z Fast Cutoff Seal
-    - cron: '0 10,22 * * *'  # 00Z & 12Z Full Cutoff Seal + Obs + Rolling Verify
+    - cron: '45 5 * * *'
+    - cron: '45 17 * * *'
+    - cron: '0 10 * * *'
+    - cron: '0 22 * * *'
 
     # --- Dedicated Daily Observation & Full Ledger Audit ---
     - cron: '15 1 * * *'    # Daily Ogimet SYNOP (incl. 333 Tmax/Tmin) + AWC METAR + Rolling Verification
@@ -67,14 +69,12 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
+# Distinct runs must never replace a pending harvest. Concurrent writers use
+# the fast-forward, merge and reseal protocol below.
 concurrency:
-  group: >-
-    path-clite-v2-${{
-      (github.event.schedule == '45 5,17 * * *' || github.event.schedule == '0 10,22 * * *' || startsWith(github.event.inputs.action, 'seal-'))
-      && 'seal'
-      || (github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'verify' && 'verify' || 'harvest')
-    }}
+  group: path-clite-v2-${{ github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -83,9 +83,11 @@ env:
   OPENBLAS_NUM_THREADS: "2"
   MKL_NUM_THREADS: "2"
   PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONSAFEPATH: "1"
   PYTHONPATH: "${{ github.workspace }}/src"
   PATH_CLITE_V2_BUNDLE_DIR: "${{ github.workspace }}/bundle"
   PATH_CLITE_V2_ARTIFACTS_DIR: "${{ github.workspace }}/ledger_worktree"
+  PATH_CLITE_V2_TRUSTED_CHECKPOINT: "${{ github.workspace }}/bundle/registry/trusted_ledger_checkpoint.json"
 
 jobs:
   blind-test:
@@ -111,18 +113,18 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq libeccodes0 libgomp1
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          python -c "import eccodes, lightgbm, omfiles; print('eccodes:', eccodes.codes_get_api_version(), 'lgb:', lightgbm.__version__)"
+          python -c "import eccodes, lightgbm, omfiles, sys, tp08_t2m, tp08_extvars; assert sys.flags.safe_path and sys.flags.dont_write_bytecode; print('eccodes:', eccodes.codes_get_api_version(), 'lgb:', lightgbm.__version__)"
+          python -m path_clite_v2.cli audit-registry
 
       - name: Checkout durable blind-test-ledger branch (defeats 7d cache eviction & 60d cron disable)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin blind-test-ledger >/dev/null 2>&1; then
-            git fetch origin blind-test-ledger:refs/remotes/origin/blind-test-ledger
-            git worktree add -B blind-test-ledger "$PATH_CLITE_V2_ARTIFACTS_DIR" origin/blind-test-ledger
-          else
-            git worktree add --orphan -b blind-test-ledger "$PATH_CLITE_V2_ARTIFACTS_DIR"
-          fi
+          # Keep refresh and rebase tracking the ledger even in single-branch clones.
+          git config --add remote.origin.fetch '+refs/heads/blind-test-ledger:refs/remotes/origin/blind-test-ledger'
+          git fetch --no-tags origin blind-test-ledger:refs/remotes/origin/blind-test-ledger
+          git worktree add -B blind-test-ledger "$PATH_CLITE_V2_ARTIFACTS_DIR" origin/blind-test-ledger
+          python -m path_clite_v2.cli verify-ledger --require-nonempty --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry
           mkdir -p "$PATH_CLITE_V2_ARTIFACTS_DIR/snapshots" "$PATH_CLITE_V2_ARTIFACTS_DIR/verification"
 
       - name: Resolve scheduled or dispatched action
@@ -133,27 +135,26 @@ jobs:
           MODE: ${{ github.event.inputs.cutoff_mode }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           CRON: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "$ACTION" ]; then
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             MODE="prospective_strict"
             DRY_RUN="false"
-            case "$CRON" in
-              "35 22 * * *"|"35 10 * * *") ACTION="harvest-mosmix";   CYCLE="next" ;;
-              "20 3 * * *"|"20 15 * * *")  ACTION="harvest-wave1";    CYCLE="auto" ;;
-              "10 4 * * *"|"10 16 * * *")  ACTION="harvest-pre-fast"; CYCLE="auto" ;;
-              "45 5,17 * * *")             ACTION="seal-fast";        CYCLE="auto" ;;
-              "45 6 * * *"|"45 18 * * *")  ACTION="harvest-wave3a";   CYCLE="auto" ;;
-              "40 7 * * *"|"40 19 * * *")  ACTION="harvest-wave3b";   CYCLE="auto" ;;
-              "25 8 * * *"|"25 20 * * *")  ACTION="harvest-wave4";    CYCLE="auto" ;;
-              "0 10,22 * * *")             ACTION="seal-full";        CYCLE="auto" ;;
-              "15 1 * * *")                ACTION="collect-obs";      CYCLE="auto" ;;
-              *)                           ACTION="verify";           CYCLE="auto" ;;
-            esac
+            CREATED="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+            SLOT="$RUNNER_TEMP/schedule.json"
+            python -m path_clite_v2.cli resolve-schedule --cron "$CRON" --created-at "$CREATED" | tee "$SLOT" -a "$GITHUB_STEP_SUMMARY"
+            ACTION="$(jq -er .action "$SLOT")"
+            CYCLE="$(jq -er .cycle_utc "$SLOT")"
           fi
           # Keep each dispatch value on a single line of GITHUB_OUTPUT.
           for value in "$ACTION" "$CYCLE" "$MODE" "$DRY_RUN"; do
             [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || exit 1
           done
+          # Keep the cycle fixed across retries, even if the UTC half-day changes.
+          if [[ "$ACTION" == seal-* ]]; then
+            CYCLE="$(python -c 'import sys; from path_clite_v2.cutoff import resolve_cycle_utc; print(resolve_cycle_utc(sys.argv[1]).isoformat())' "$CYCLE")"
+          fi
           echo "action=$ACTION" >> "$GITHUB_OUTPUT"
           echo "cycle=$CYCLE" >> "$GITHUB_OUTPUT"
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
@@ -168,66 +169,99 @@ jobs:
         run: |
           case "$ACTION" in
             harvest-mosmix)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models mosmix --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 15 --poll-interval-s 60
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models mosmix --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 15 --poll-interval-s 60
               ;;
             harvest-wave1)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave1 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave1 --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
               ;;
             harvest-pre-fast)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 80 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 100 --poll-interval-s 90
               ;;
             harvest-wave1b)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 50 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 50 --poll-interval-s 90
               ;;
             harvest-wave2)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave2 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave2 --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
               ;;
             harvest-wave3a)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave3a --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 25 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave3a --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc full --max-poll-minutes 25 --poll-interval-s 90
               ;;
             harvest-wave3b)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models ecmwf_ifs_hres,cma_grapes_global --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 20 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models ecmwf_ifs_hres,cma_grapes_global --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc full --max-poll-minutes 20 --poll-interval-s 90
               ;;
             harvest-wave4)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave4 --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72 --poll-until-utc full --max-poll-minutes 80 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel full --models wave4 --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc full --max-poll-minutes 80 --poll-interval-s 90
               ;;
-            seal-fast)
-              python -m path_clite_v2.cli seal-cutoff --cycle-utc "$CYCLE" --cutoff-channel fast --cutoff-mode "$MODE" --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72
-              ;;
-            seal-full)
-              python -m path_clite_v2.cli seal-cutoff --cycle-utc "$CYCLE" --cutoff-channel full --cutoff-mode "$MODE" --leads 6,12,24,48,72,120,168 --extrema-leads 24,48,72
-              python -m path_clite_v2.cli collect-obs --ogimet-spacing-sec 4.6
-              python -m path_clite_v2.cli verify-live
+            seal-fast|seal-full)
+              # Run the same refresh and inference on the first attempt and any stale retry.
+              cat > "$RUNNER_TEMP/seal.sh" <<'SEAL'
+          set -euo pipefail
+          git -C "$PATH_CLITE_V2_ARTIFACTS_DIR" fetch origin blind-test-ledger
+          git -C "$PATH_CLITE_V2_ARTIFACTS_DIR" merge --ff-only origin/blind-test-ledger
+          git -C "$PATH_CLITE_V2_ARTIFACTS_DIR" merge-base --is-ancestor HEAD origin/blind-test-ledger
+          git -C "$PATH_CLITE_V2_ARTIFACTS_DIR" diff --quiet HEAD -- live_forecasts_v2.parquet ledger_chain.jsonl
+          INPUT_LEDGER_COMMIT="$(git -C "$PATH_CLITE_V2_ARTIFACTS_DIR" rev-parse HEAD)"
+          INPUT_LIVE_FC_SHA256="$(sha256sum "$PATH_CLITE_V2_ARTIFACTS_DIR/live_forecasts_v2.parquet" | cut -d' ' -f1)"
+          committed_sha="$(git -C "$PATH_CLITE_V2_ARTIFACTS_DIR" show "$INPUT_LEDGER_COMMIT:live_forecasts_v2.parquet" | sha256sum | cut -d' ' -f1)"
+          [[ "$INPUT_LIVE_FC_SHA256" == "$committed_sha" ]]
+          printf 'INPUT_LEDGER_COMMIT=%s\nINPUT_LIVE_FC_SHA256=%s\n' "$INPUT_LEDGER_COMMIT" "$INPUT_LIVE_FC_SHA256" > "$GITHUB_WORKSPACE/.seal_input_state"
+          python -m path_clite_v2.cli seal-cutoff --cycle-utc "$CYCLE" --cutoff-channel "${ACTION#seal-}" --cutoff-mode "$MODE" \
+            --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --tp08-extrema-leads 24,36,48,60,72,84 \
+            --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry \
+            --require-live-input-for-prospective --input-commit "$INPUT_LEDGER_COMMIT" --input-live-forecasts-sha256 "$INPUT_LIVE_FC_SHA256"
+          if [[ "$ACTION" == seal-full ]]; then
+            python -m path_clite_v2.cli collect-obs --ogimet-spacing-sec 4.6
+            python -m path_clite_v2.cli verify-live --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry
+          fi
+          SEAL
+              bash "$RUNNER_TEMP/seal.sh"
               ;;
             collect-obs)
               python -m path_clite_v2.cli collect-obs --ogimet-spacing-sec 4.6
-              python -m path_clite_v2.cli verify-live
+              python -m path_clite_v2.cli verify-live --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry
               ;;
             verify)
-              python -m path_clite_v2.cli verify-ledger --require-nonempty
-              python -m path_clite_v2.cli verify-live
+              python -m path_clite_v2.cli verify-ledger --require-nonempty --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry --trusted-anchor-seq 20 --trusted-anchor-sha256 7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191 --expected-min-entries 21
+              python -m path_clite_v2.cli verify-live --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry
               ;;
             *) echo "Unsupported action" >&2; exit 1 ;;
           esac
+          # Freeze only freshly harvested inputs locally. The ledger gate checks
+          # the same HEAD blob for every action before any seal or push.
+          if [[ "$ACTION" == harvest-* ]]; then
+            cd "$PATH_CLITE_V2_ARTIFACTS_DIR"
+            git add -- live_forecasts_v2.parquet
+            if ! git diff --cached --quiet -- live_forecasts_v2.parquet; then
+              git commit -m "path_clite_v2($ACTION): refresh forecasts" -- live_forecasts_v2.parquet
+            fi
+          fi
 
       - name: Hard Gate — Verify Cryptographic Hash-Chain Ledger Before Commit
         if: always()
         run: |
-          python -m path_clite_v2.cli verify-ledger --require-nonempty
+          python -m path_clite_v2.cli verify-ledger --require-nonempty --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry --trusted-anchor-seq 20 --trusted-anchor-sha256 7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191 --expected-min-entries 21
 
       - name: Commit & Fast-Forward Push Immutable Ledger to blind-test-ledger (retry x5)
         if: success() && steps.dispatch.outputs.dry_run == 'false'
         env:
           ACTION: ${{ steps.dispatch.outputs.action }}
+          CYCLE: ${{ steps.dispatch.outputs.cycle }}
+          MODE: ${{ steps.dispatch.outputs.mode }}
         run: |
+          set -euo pipefail
           cd "$PATH_CLITE_V2_ARTIFACTS_DIR"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No ledger changes to commit."
-            exit 0
-          fi
-          TS_UTC="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          git commit -m "path_clite_v2($ACTION): seal/update ledger at ${TS_UTC}"
+          commit_ledger_changes() {
+            git add -A -- ':(exclude).ledger_chain.lock'
+            if git diff --cached --quiet; then
+              if [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/blind-test-ledger)" ]]; then
+                echo "No ledger changes to commit."
+                exit 0
+              fi
+              return 0
+            fi
+            git commit -m "path_clite_v2($ACTION): seal/update ledger at $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          }
+          commit_ledger_changes
           for attempt in 1 2 3 4 5; do
             if git push origin blind-test-ledger; then
               echo "Pushed blind-test-ledger cleanly on attempt ${attempt}"
@@ -236,8 +270,51 @@ jobs:
             echo "Push conflict on attempt ${attempt}; rebasing fast-forward..."
             if [ "$attempt" -eq 5 ]; then exit 1; fi
             sleep $((attempt * 3))
-            git pull --rebase origin blind-test-ledger
-            python -m path_clite_v2.cli verify-ledger --require-nonempty
+            reseal=false
+            if ! git pull --rebase origin blind-test-ledger; then
+              # A competing seal or harvest can conflict in ledger or binary Parquet files.
+              git rebase --abort
+              reseal=true
+            fi
+            if [[ "$ACTION" == seal-* ]]; then
+              source "$GITHUB_WORKSPACE/.seal_input_state"
+              # Inspect the remote tree, excluding our own new ledger entry and observations.
+              remote_sha="$(git show origin/blind-test-ledger:live_forecasts_v2.parquet | sha256sum | cut -d' ' -f1)"
+              if [[ "$remote_sha" != "$INPUT_LIVE_FC_SHA256" ]] || ! git diff --quiet "$INPUT_LEDGER_COMMIT" origin/blind-test-ledger -- ledger_chain.jsonl live_obs_v2.parquet; then
+                reseal=true
+              fi
+              if [[ "$reseal" == true ]]; then
+                git reset --hard origin/blind-test-ledger
+                bash "$RUNNER_TEMP/seal.sh"
+              fi
+            fi
+            if [[ "$ACTION" != seal-* && "$reseal" == true ]]; then
+              mkdir -p "$RUNNER_TEMP/conflict_merge"
+              rm -f "$RUNNER_TEMP/conflict_merge/live_forecasts_v2.parquet" "$RUNNER_TEMP/conflict_merge/live_obs_v2.parquet"
+              merge_args=()
+              if [[ "$ACTION" == harvest-* ]] && git cat-file -e HEAD:live_forecasts_v2.parquet 2>/dev/null; then
+                git show HEAD:live_forecasts_v2.parquet > "$RUNNER_TEMP/conflict_merge/live_forecasts_v2.parquet"
+                merge_args+=(--forecasts-parquet "$RUNNER_TEMP/conflict_merge/live_forecasts_v2.parquet")
+              fi
+              if [[ "$ACTION" == collect-obs ]] && git cat-file -e HEAD:live_obs_v2.parquet 2>/dev/null; then
+                git show HEAD:live_obs_v2.parquet > "$RUNNER_TEMP/conflict_merge/live_obs_v2.parquet"
+                merge_args+=(--obs-parquet "$RUNNER_TEMP/conflict_merge/live_obs_v2.parquet")
+              fi
+              git reset --hard origin/blind-test-ledger
+              if [[ "${#merge_args[@]}" -gt 0 ]]; then
+                python -m path_clite_v2.cli merge-live-parquet "${merge_args[@]}"
+                if [[ "$ACTION" == harvest-* ]] && ! git diff --quiet HEAD -- live_forecasts_v2.parquet; then
+                  git commit -m "path_clite_v2($ACTION): merge forecasts" -- live_forecasts_v2.parquet
+                fi
+              fi
+              if [[ "$ACTION" == collect-obs || "$ACTION" == verify ]]; then
+                python -m path_clite_v2.cli verify-live --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry
+              fi
+            fi
+            python -m path_clite_v2.cli verify-ledger --require-nonempty --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry --trusted-anchor-seq 20 --trusted-anchor-sha256 7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191 --expected-min-entries 21
+            if [[ "$reseal" == true ]]; then
+              commit_ledger_changes
+            fi
           done
           exit 1
 

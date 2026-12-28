@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
 
 import lightgbm as lgb
 import numpy as np
@@ -25,6 +25,9 @@ from tp07.common.checksums import sha256_file
 from tp07.common.runtime import assert_lgb_cpu_params, to_utc_ns
 from tp07.models.cold_head import (
     DEFAULT_SEEDS,
+    _artifact_path,
+    _directory_store,
+    _load_head_boosters,
     compute_cell_weights,
     make_station_group_folds,
 )
@@ -36,6 +39,9 @@ from tp07.models.features import (
     mask_history_features_inplace,
     normalize_blocks,
 )
+
+if TYPE_CHECKING:
+    from path_clite_v2.artifact_store import FrozenArtifactStore
 
 DEFAULT_HIST_LGB_PARAMS: dict[str, Any] = {
     "boosting_type": "gbdt",
@@ -805,12 +811,18 @@ class HistoryResidualHead:
         num_threads: int | None = None,
     ) -> HistoryResidualHead:
         """Reload `HistoryResidualHead` from `outdir`, verifying SHA-256 and global bans."""
-        out = Path(outdir)
-        meta_path = out / "meta.json"
-        if not meta_path.is_file():
-            raise FileNotFoundError(f"Missing HistoryResidualHead meta.json at {meta_path}")
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return cls.load_from_store(_directory_store(outdir), verify_sha256=verify_sha256, num_threads=num_threads)
 
+    @classmethod
+    def load_from_store(
+        cls,
+        store: FrozenArtifactStore,
+        prefix: str = "",
+        *,
+        verify_sha256: bool = True,
+        num_threads: int | None = 2,
+    ) -> HistoryResidualHead:
+        meta = store.read_verified_json(_artifact_path(prefix, "meta.json"))
         feature_names = assert_no_forbidden_features(meta["feature_names"], head="hist")
         obj = cls(
             blocks=meta["blocks"],
@@ -833,28 +845,10 @@ class HistoryResidualHead:
         obj.feature_names_ = feature_names
         obj.fit_metadata_ = meta.get("fit_metadata", {})
 
-        boosters: dict[int, list[lgb.Booster]] = {}
-        for seed in obj.seeds:
-            entries = meta["booster_files"][str(seed)]
-            seed_list: list[lgb.Booster] = []
-            for ent in entries:
-                fpath = out / ent["file"]
-                if not fpath.is_file():
-                    raise FileNotFoundError(f"Missing HistoryResidualHead booster file: {fpath}")
-                if verify_sha256:
-                    actual = sha256_file(fpath)
-                    if actual != ent["sha256"]:
-                        raise ValueError(
-                            f"SHA-256 mismatch for {fpath}: actual={actual} != expected={ent['sha256']}"
-                        )
-                b = lgb.Booster(model_file=str(fpath))
-                b_feats = assert_no_forbidden_features(b.feature_name(), head="hist")
-                if b_feats != feature_names:
-                    raise ValueError(f"Loaded booster feature mismatch in {fpath}")
-                seed_list.append(b)
-            boosters[seed] = seed_list
-
-        obj.boosters_ = boosters
+        obj.boosters_ = _load_head_boosters(
+            store, prefix, meta, head="hist", seeds=obj.seeds, feature_names=feature_names,
+            check_features=assert_no_forbidden_features, verify_sha256=verify_sha256, num_threads=obj.num_threads,
+        )
         obj.is_fitted_ = True
         return obj
 
