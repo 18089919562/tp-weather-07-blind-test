@@ -40,7 +40,7 @@ from path_clite_v2.adapters import (
     canonical_spec_sha256,
 )
 from path_clite_v2.artifact_store import FrozenArtifactStore, ModelIntegrityError
-from path_clite_v2.cutoff import CutoffGateResult, apply_cutoff_gate
+from path_clite_v2.cutoff import CutoffGateResult, apply_cutoff_gate, exclude_diagnostic_spread_rows
 from path_clite_v2.extrema import aggregate_24h_forecast_extrema, clamp_wind_non_negative
 from path_clite_v2.feature_bridge import (
     LIVE_RAW_TO_TP06_CODE,
@@ -459,22 +459,26 @@ class ShadowEngineV2:
         t_cut = gate.cutoff_utc
         snap_id = build_snapshot_id(init_ts, gate.cutoff_channel, gate.cutoff_mode)
         admitted, wind_audit = clamp_wind_non_negative(gate.admitted_df)
+        # B-SHADOW-R5-1: Exclude diagnostic-only spread rows explicitly BEFORE invoking any shadow-model builder.
+        admitted_for_shadow = exclude_diagnostic_spread_rows(admitted)
         target_lead_set = {int(x) for x in target_leads}
         rows: list[dict[str, Any]] = []
         tp08_audit: dict[str, Any] = {}
-        if not admitted.empty:
-            # History builders see previous cycles outside the current cutoff gate.
-            live_forecasts_df = live_forecasts_df.loc[complete_ensemble_inventory(live_forecasts_df)]
+        if not admitted_for_shadow.empty:
+            # History builders see previous cycles outside the current cutoff gate, never diagnostic spread rows.
+            live_for_shadow = exclude_diagnostic_spread_rows(
+                live_forecasts_df.loc[complete_ensemble_inventory(live_forecasts_df)]
+            )
             # Keep all admitted substeps for extrema, even outside the point forecast grid.
-            admitted_main = admitted.loc[
-                pd.to_numeric(admitted["forecast_lead_hours"]).astype(int).isin(target_lead_set)
+            admitted_main = admitted_for_shadow.loc[
+                pd.to_numeric(admitted_for_shadow["forecast_lead_hours"]).astype(int).isin(target_lead_set)
             ].copy()
             rows, live_wide = self._generate_v21_rows(
-                gate, snap_id, admitted, admitted_main, live_forecasts_df, live_obs_df, target_lead_set, extrema_leads,
+                gate, snap_id, admitted_for_shadow, admitted_main, live_for_shadow, live_obs_df, target_lead_set, extrema_leads,
             )
             if self.tp08_adapters:
                 tp08_rows, tp08_audit = self._generate_tp08_rows(
-                    gate, admitted, admitted_main, live_wide, live_forecasts_df, live_obs_df,
+                    gate, admitted_for_shadow, admitted_main, live_wide, live_for_shadow, live_obs_df,
                     target_lead_set, tp08_extrema_leads,
                 )
                 rows.extend(tp08_rows)

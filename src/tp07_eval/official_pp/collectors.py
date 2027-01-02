@@ -25,11 +25,13 @@ CRITICAL EMPIRICAL SAFEGUARDS ENFORCED:
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
 import io
 import json
 import math
 import re
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -51,7 +53,10 @@ from tp07_eval.common.config import (
 )
 from tp07_eval.official_pp.http_utils import (
     MAX_HTTP_THREADS,
+    MIN_DEADLINE_BUDGET_S,
     HttpResponseRecord,
+    _close_response_quietly,
+    _spawn_socket_abort,
     bilinear_sample_regular_ll,
     build_http_session,
     decode_regular_ll_grib2_message,
@@ -67,6 +72,8 @@ from tp07_eval.official_pp.http_utils import (
     utc_now,
     validate_single_grib2_message,
 )
+
+_ORIG_REQUEST_WITH_RETRY: Final[Any] = request_with_retry
 
 # ---------------------------------------------------------------------------
 # Upstream Endpoints & Constants
@@ -121,6 +128,7 @@ MISSING_REASONS: Final[frozenset[str]] = frozenset(
         "network_error",
         "timeout",
         "decode_error",
+        "incomplete_ensemble",
         "cycle_unsupported",
         "upstream_sentinel_missing",
         "invalid_coordinates",
@@ -1238,6 +1246,17 @@ def decode_naefs_grib2_bytes(
             i_scans_neg=i_neg,
         )
 
+        if is_spread and sname in ("2t", "10si"):
+            valid_mask = np.isfinite(lats) & np.isfinite(lons)
+            valid_vals = sampled[valid_mask]
+            if (
+                valid_vals.size == 0
+                or bool(np.any(~np.isfinite(valid_vals)))
+                or bool(np.any(valid_vals < 0.0))
+                or bool(np.any(valid_vals > 100.0))
+            ):
+                raise ValueError(f"NAEFS gespr {sname} spread invalid (non-finite or outside [0, 100])")
+
         if sname in ("2t", "tmax", "tmin", "2d"):
             out[sname] = sampled if is_spread else (sampled - 273.15)
         elif sname == "sp":
@@ -1259,6 +1278,120 @@ def decode_naefs_grib2_bytes(
     return out
 
 
+def _is_det_http_status(code: int | None) -> bool:
+    return code is not None and 400 <= int(code) < 500 and int(code) not in (404, 408, 429)
+
+
+def _select_final_http_status(statuses: Sequence[int | None], *, had_decode_error: bool) -> int | None:
+    """Return deterministic 4xx status ONLY when all attempted mirrors returned deterministic 4xx."""
+    if not statuses or had_decode_error:
+        return None
+    det = [int(s) for s in statuses if _is_det_http_status(s)]
+    if len(det) == len(statuses):
+        return det[-1]
+    non_det = [int(s) for s in statuses if s is not None and not _is_det_http_status(s)]
+    return non_det[-1] if non_det else None
+
+
+def _has_transient_mirror_failure(
+    reasons: Sequence[str], statuses: Sequence[int | None],
+) -> str | None:
+    """Return an explicit transient reason whenever ANY attempted mirror failed transiently (order-independent)."""
+    for r, sc in zip(reasons, statuses):
+        rs = str(r or "").strip().lower()
+        if rs == "decode_error":
+            continue
+        if sc is not None:
+            code = int(sc)
+            if code in (404, 408, 429) or code >= 500:
+                if code == 404:
+                    return "http_404_not_published"
+                if code == 429:
+                    return "http_429_rate_limited"
+                return "timeout" if rs == "timeout" else "network_error"
+        elif rs in ("timeout", "network_error", "http_404_not_published", "http_429_rate_limited"):
+            return rs
+    return None
+
+
+def _run_cancellable_pool(
+    fn: Callable[[Any], Any], items: Sequence[Any], *, workers: int, deadline_ts: pd.Timestamp | None,
+    cancel_event: threading.Event, on_timeout: Callable[[Any, bool], Any],
+    active_resps: list[Any] | None = None, active_lock: threading.Lock | None = None,
+    attempted_events: Sequence[threading.Event] | None = None,
+) -> list[Any]:
+    """Execute tasks with hard cancellable daemon-thread deadline (NEVER bypassed when deadline_ts is set)."""
+    n = len(items)
+    if n == 0:
+        return []
+    if deadline_ts is None:
+        if workers <= 1 or n <= 1:
+            return [fn(it) for it in items]
+        with ThreadPoolExecutor(max_workers=max(1, min(int(workers), n))) as ex:
+            return list(ex.map(fn, items))
+    if cancel_event.is_set() or float((deadline_ts - utc_now()).total_seconds()) < MIN_DEADLINE_BUDGET_S:
+        cancel_event.set()
+        return [on_timeout(it, True) for it in items]
+
+    lock, done_evt, state = threading.Lock(), threading.Event(), {"next_idx": 0, "done_count": 0}
+    started, finished, results, errors = [False] * n, [False] * n, [None] * n, [None] * n
+
+    def _worker() -> None:
+        while True:
+            with lock:
+                if cancel_event.is_set() or state["next_idx"] >= n:
+                    return
+                idx = state["next_idx"]
+                state["next_idx"] += 1
+                started[idx] = True
+            err, val = None, None
+            try:
+                val = fn(items[idx])
+            except BaseException as exc:
+                err = exc
+            with lock:
+                results[idx], errors[idx], finished[idx] = val, err, True
+                state["done_count"] += 1
+                if state["done_count"] >= n:
+                    done_evt.set()
+
+    threads = [threading.Thread(target=_worker, daemon=True) for _ in range(max(1, min(int(workers), n)))]
+    for t in threads:
+        t.start()
+    done_evt.wait(timeout=max(0.0, float((deadline_ts - utc_now()).total_seconds())))
+    with lock:
+        snap_finished, snap_started = list(finished), list(started)
+        snap_results, snap_errors = list(results), list(errors)
+    timed_out = not done_evt.is_set()
+    if timed_out:
+        cancel_event.set()
+        if active_resps is not None:
+            if active_lock is not None:
+                with active_lock:
+                    snap = list(active_resps)
+            else:
+                snap = list(active_resps)
+            _spawn_socket_abort(snap)
+
+    out, first_err = [], None
+    for i, it in enumerate(items):
+        if snap_finished[i]:
+            if snap_errors[i] is not None and first_err is None:
+                first_err = snap_errors[i]
+            out.append(snap_results[i])
+        else:
+            was_unattempted = (
+                (not attempted_events[i].is_set()) if attempted_events is not None else (not snap_started[i])
+            )
+            out.append(on_timeout(it, was_unattempted))
+    if not timed_out:
+        for t in threads:
+            t.join(timeout=0.05)
+    if first_err is not None:
+        raise first_err
+    return out
+
+
 def fetch_naefs_bc(
     stations_df: pd.DataFrame,
     init_utc: str | pd.Timestamp | dt.datetime,
@@ -1267,12 +1400,13 @@ def fetch_naefs_bc(
     stats: Sequence[str] = NAEFS_DEFAULT_STATS,
     max_workers: int = 4,
     session: requests.Session | None = None,
+    deadline_utc: pd.Timestamp | dt.datetime | None = None,
 ) -> pd.DataFrame:
     """Fetch NOAA/ECCC NAEFS Bias-Corrected (`0.50°`) from NOMADS (`provenance_class="official_gridded_bc_ensemble"`).
 
     - Supports `00Z` and `12Z` cycles ONLY (`06Z`/`18Z` cleanly emit `missing_reason="cycle_unsupported"` without retrying 403).
-    - Attaches `gespr`/`ge10pt`/`ge50pt`/`ge90pt` probabilistic columns onto `naefs_bc_geavg` rows as well as
-      emitting individual per-stat rows (`naefs_bc_gespr` sets `is_spread=True`, `forecast_t2m_c=NaN`, `fc_t2m_spread_c=Δ°C`).
+    - Attaches `ge10pt`/`ge50pt`/`ge90pt` quantile columns onto `naefs_bc_geavg` rows while keeping
+      `naefs_bc_gespr` isolated on its own spread row (`is_spread=True`, `forecast_t2m_c=NaN`, `fc_t2m_spread_c=Δ°C`).
     """
     stns = normalize_stations_df(stations_df)
     lead_list = [int(h) for h in leads]
@@ -1290,96 +1424,143 @@ def fetch_naefs_bc(
     sample_lons = np.where(valid_coord, slons, np.nan)
 
     # 06Z and 18Z return HTTP 403 on NOMADS — fail cleanly without network retries
-    if init_ts.hour not in (0, 12):
+    early_reason = "cycle_unsupported" if init_ts.hour not in (0, 12) else ("invalid_coordinates" if not np.any(valid_coord) else None)
+    if early_reason is not None:
         now = utc_now()
-        rows: list[dict[str, Any]] = []
-        for lead_h in lead_list:
-            vts = init_ts + pd.Timedelta(hours=lead_h)
-            for st in stat_list:
-                url = f"{NAEFS_NOMADS_BASE}/naefs.{ymd}/{cc}/pgrb2ap5_bc/naefs_{st}.t{cc}z.pgrb2a.0p50_bcf{lead_h:03d}"
-                for _, srow in stns.iterrows():
-                    rows.append(
-                        _make_base_row(
-                            station_row=srow,
-                            model_name=f"naefs_bc_{st}",
-                            model_short=_NAEFS_SHORT_MAP.get(st, f"NAEFS_{st.upper()}"),
-                            provenance_class="official_gridded_bc_ensemble",
-                            provenance_class_code=1,
-                            is_official_agency=True,
-                            elevation_adjusted=False,
-                            is_spread=(st == "gespr"),
-                            init_ts=init_ts,
-                            lead_h=lead_h,
-                            valid_ts=vts,
-                            upstream_lm=pd.NaT,
-                            first_seen=now,
-                            fetch_done=now,
-                            missing_reason="cycle_unsupported",
-                            source="NOAA_ECCC_NAEFS_BC_NOMADS",
-                            source_url=url,
-                        )
-                    )
-        return normalize_unified_forecast_df(rows)
-
-    if not np.any(valid_coord):
-        now = utc_now()
-        rows = []
-        for lead_h in lead_list:
-            vts = init_ts + pd.Timedelta(hours=lead_h)
-            for st in stat_list:
-                url = f"{NAEFS_NOMADS_BASE}/naefs.{ymd}/{cc}/pgrb2ap5_bc/naefs_{st}.t{cc}z.pgrb2a.0p50_bcf{lead_h:03d}"
-                for _, srow in stns.iterrows():
-                    rows.append(
-                        _make_base_row(
-                            station_row=srow,
-                            model_name=f"naefs_bc_{st}",
-                            model_short=_NAEFS_SHORT_MAP.get(st, f"NAEFS_{st.upper()}"),
-                            provenance_class="official_gridded_bc_ensemble",
-                            provenance_class_code=1,
-                            is_official_agency=True,
-                            elevation_adjusted=False,
-                            is_spread=(st == "gespr"),
-                            init_ts=init_ts,
-                            lead_h=lead_h,
-                            valid_ts=vts,
-                            upstream_lm=pd.NaT,
-                            first_seen=now,
-                            fetch_done=now,
-                            missing_reason="invalid_coordinates",
-                            source="NOAA_ECCC_NAEFS_BC_NOMADS",
-                            source_url=url,
-                        )
-                    )
+        rows = [
+            _make_base_row(
+                station_row=srow, model_name=f"naefs_bc_{st}", model_short=_NAEFS_SHORT_MAP.get(st, f"NAEFS_{st.upper()}"),
+                provenance_class="official_gridded_bc_ensemble", provenance_class_code=1, is_official_agency=True,
+                elevation_adjusted=False, is_spread=(st == "gespr"), init_ts=init_ts, lead_h=lead_h,
+                valid_ts=init_ts + pd.Timedelta(hours=lead_h), upstream_lm=pd.NaT, first_seen=now, fetch_done=now,
+                missing_reason=early_reason, source="NOAA_ECCC_NAEFS_BC_NOMADS",
+                source_url=f"{NAEFS_NOMADS_BASE}/naefs.{ymd}/{cc}/pgrb2ap5_bc/naefs_{st}.t{cc}z.pgrb2a.0p50_bcf{lead_h:03d}",
+            )
+            for lead_h in lead_list for st in stat_list for _, srow in stns.iterrows()
+        ]
         return normalize_unified_forecast_df(rows)
 
     own_sess = session is None
     workers = max(1, min(int(max_workers), MAX_HTTP_THREADS))
-    sess = session or build_http_session(ipv4_only=False, pool_maxsize=workers)
+    deadline_ts = _to_utc_ts(deadline_utc) if deadline_utc is not None else None
+    use_per_worker_sess = own_sess and (deadline_ts is not None)
+    sess = None if use_per_worker_sess else (session or build_http_session(ipv4_only=False, pool_maxsize=workers))
+    cancel_event = threading.Event()
+    active_resps: list[Any] = []
+    active_lock = threading.Lock()
+    is_spread_only = stat_list == ["gespr"]
+
+    def _naefs_rem() -> float | None:
+        return None if deadline_ts is None else float((deadline_ts - utc_now()).total_seconds())
+
+    def _naefs_exp() -> bool:
+        rem = _naefs_rem()
+        return cancel_event.is_set() or (rem is not None and rem < MIN_DEADLINE_BUDGET_S)
 
     tasks = [(lead_h, st) for lead_h in lead_list for st in stat_list]
+    indexed_tasks = list(enumerate(tasks))
+    task_http_events = [threading.Event() for _ in tasks]
+    deferred_leads: set[tuple[str, int]] = set()
+    lead_http_statuses: dict[tuple[str, int], int] = {}
+    lead_deterministic_error: dict[tuple[str, int], bool] = {}
 
-    def _fetch_one(task: tuple[int, str]) -> tuple[int, str, HttpResponseRecord, dict[str, np.ndarray] | None, str]:
-        lead_h, st = task
+    def _mk_to(lh: int, st: str, detail: str, deferred: bool) -> tuple[int, str, HttpResponseRecord, None, str, bool, pd.Timestamp]:
+        u = f"{NAEFS_NOMADS_BASE}/naefs.{ymd}/{cc}/pgrb2ap5_bc/naefs_{st}.t{cc}z.pgrb2a.0p50_bcf{lh:03d}"
+        now_t = utc_now()
+        return lh, st, HttpResponseRecord(None, b"", {}, u, now_t, "timeout", detail, attempted_http=not deferred), None, "timeout", deferred, now_t
+
+    def _fetch_one(it: tuple[int, tuple[int, str]]) -> tuple[int, str, HttpResponseRecord, dict[str, np.ndarray] | None, str, bool, pd.Timestamp]:
+        idx, (lead_h, st) = it
         url = f"{NAEFS_NOMADS_BASE}/naefs.{ymd}/{cc}/pgrb2ap5_bc/naefs_{st}.t{cc}z.pgrb2a.0p50_bcf{lead_h:03d}"
-        rec = request_with_retry(sess, "GET", url, timeout=(15.0, 45.0))
-        if rec.error_reason != "ok":
-            return lead_h, st, rec, None, rec.error_reason
-        if not rec.content or len(rec.content) < 16 or b"GRIB" not in rec.content[:16]:
-            return lead_h, st, rec, None, "decode_error"
+        if _naefs_exp():
+            return _mk_to(lead_h, st, "deadline_exceeded", True)
+        local_sess = build_http_session(ipv4_only=False, pool_maxsize=1) if use_per_worker_sess else sess
+        assert local_sess is not None
         try:
-            decoded = decode_naefs_grib2_bytes(rec.content, stat=st, lead_h=lead_h, lats=sample_lats, lons=sample_lons)
-            return lead_h, st, rec, decoded, "ok"
-        except Exception:
-            return lead_h, st, rec, None, "decode_error"
+            if _naefs_exp():
+                return _mk_to(lead_h, st, "deadline_exceeded", True)
+            rem = _naefs_rem()
+            req_kw: dict[str, Any] = {}
+            to: tuple[float, float] = (15.0, 45.0)
+            if deadline_ts is not None and rem is not None:
+                to = (min(15.0, rem), min(45.0, rem))
+                req_kw = {"deadline_utc": deadline_ts, "cancel_event": cancel_event}
+                if request_with_retry is _ORIG_REQUEST_WITH_RETRY:
+                    req_kw.update(
+                        active_resps=active_resps,
+                        active_lock=active_lock,
+                        http_entered_event=task_http_events[idx],
+                        _in_cancellable_worker=True,
+                    )
+                if is_spread_only:
+                    req_kw["max_attempts"] = 1
+            if request_with_retry is not _ORIG_REQUEST_WITH_RETRY:
+                task_http_events[idx].set()
+            rec = request_with_retry(local_sess, "GET", url, timeout=to, **req_kw)
+            if not getattr(rec, "attempted_http", True):
+                return _mk_to(lead_h, st, "deadline_exceeded_preflight", True)
+            if deadline_ts is not None and (
+                utc_now() > deadline_ts
+                or cancel_event.is_set()
+                or (pd.notna(rec.wall_clock_seen_utc) and rec.wall_clock_seen_utc > deadline_ts)
+            ):
+                return _mk_to(lead_h, st, "deadline_exceeded_post_response", False)
+            if rec.error_reason != "ok":
+                return lead_h, st, rec, None, rec.error_reason, False, utc_now()
+            if not rec.content or len(rec.content) < 16 or b"GRIB" not in rec.content[:16]:
+                return lead_h, st, rec, None, "decode_error", False, utc_now()
+            if deadline_ts is not None and (utc_now() > deadline_ts or cancel_event.is_set()):
+                return _mk_to(lead_h, st, "deadline_exceeded_pre_decode", False)
+            try:
+                decoded = decode_naefs_grib2_bytes(rec.content, stat=st, lead_h=lead_h, lats=sample_lats, lons=sample_lons)
+                comp_ts = utc_now()
+                if deadline_ts is not None and (comp_ts > deadline_ts or cancel_event.is_set()):
+                    return _mk_to(lead_h, st, "deadline_exceeded_post_decode", False)
+                return lead_h, st, rec, decoded, "ok", False, comp_ts
+            except Exception:
+                if deadline_ts is not None and (utc_now() > deadline_ts or cancel_event.is_set()):
+                    return _mk_to(lead_h, st, "deadline_exceeded_decode_error", False)
+                return lead_h, st, rec, None, "decode_error", False, utc_now()
+        finally:
+            if use_per_worker_sess:
+                local_sess.close()
 
     try:
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            fetched = list(ex.map(_fetch_one, tasks))
+        fetched = _run_cancellable_pool(
+            _fetch_one,
+            indexed_tasks,
+            workers=workers,
+            deadline_ts=deadline_ts,
+            cancel_event=cancel_event,
+            on_timeout=lambda it, un: _mk_to(it[1][0], it[1][1], "deadline_exceeded", un),
+            active_resps=active_resps,
+            active_lock=active_lock,
+            attempted_events=task_http_events,
+        )
     finally:
-        if own_sess:
+        if own_sess and sess is not None:
             sess.close()
 
-    by_key = {(lead_h, st): (rec, dec, reason) for lead_h, st, rec, dec, reason in fetched}
+    by_key: dict[tuple[int, str], tuple[Any, dict[str, np.ndarray] | None, str]] = {}
+    for lead_h, st, rec, dec, reason, was_deferred, comp_ts in fetched:
+        if reason == "ok" and deadline_ts is not None:
+            late_rec = pd.notna(rec.wall_clock_seen_utc) and rec.wall_clock_seen_utc > deadline_ts
+            late_comp = pd.notna(comp_ts) and comp_ts > deadline_ts
+            if late_rec or late_comp:
+                _, _, rec, dec, reason, was_deferred, comp_ts = _mk_to(lead_h, st, "deadline_exceeded", False)
+        by_key[(lead_h, st)] = (rec, dec, reason)
+        mkey = (f"naefs_bc_{st}", int(lead_h))
+        if was_deferred:
+            deferred_leads.add(mkey)
+        elif reason != "ok":
+            sc = getattr(rec, "status_code", None)
+            if sc is not None:
+                lead_http_statuses[mkey] = int(sc)
+            tr = _has_transient_mirror_failure([reason], [sc])
+            lead_deterministic_error[mkey] = (tr is None) and (
+                reason in ("decode_error", "invalid_coordinates", "http_400_bad_request", "http_403_forbidden")
+                or _is_det_http_status(sc)
+            )
     done_ts = utc_now()
     rows = []
 
@@ -1403,7 +1584,11 @@ def fetch_naefs_bc(
                     row_reason = reason if reason != "ok" else "decode_error"
                     row_lm = pd.NaT
                 elif is_spr:
-                    has_spr = ("2t" in dec and np.isfinite(dec["2t"][i])) or ("10si" in dec and np.isfinite(dec["10si"][i]))
+                    has_2t = "2t" in dec
+                    has_10si = "10si" in dec
+                    ok_2t = (not has_2t) or (bool(np.isfinite(dec["2t"][i])) and 0.0 <= float(dec["2t"][i]) <= 100.0)
+                    ok_10si = (not has_10si) or (bool(np.isfinite(dec["10si"][i])) and 0.0 <= float(dec["10si"][i]) <= 100.0)
+                    has_spr = (has_2t or has_10si) and ok_2t and ok_10si
                     row_reason = "ok" if has_spr else "decode_error"
                     row_lm = lm_ts if row_reason == "ok" else pd.NaT
                 else:
@@ -1475,13 +1660,12 @@ def fetch_naefs_bc(
 
                     groups = _single_payload_groups(r)
                     if st == "geavg":
-                        # Only finite station values actually copied affect this row.
+                        # B-03-R5-4: Merge ONLY point-quantile companions (`ge10pt`/`ge50pt`/`ge90pt`);
+                        # NEVER merge optional diagnostic `gespr` arrival or spread values into `naefs_bc_geavg`!
                         for stat, key, column, group in (
-                            ("gespr", "2t", "fc_t2m_spread_c", "t2m"),
                             ("ge10pt", "2t", "fc_t2m_p10_c", "t2m"),
                             ("ge50pt", "2t", "fc_t2m_p50_c", "t2m"),
                             ("ge90pt", "2t", "fc_t2m_p90_c", "t2m"),
-                            ("gespr", "10si", "fc_wind_err_est_ms", "wind"),
                         ):
                             companion = by_key.get((lead_h, stat))
                             if companion is None or companion[1] is None or key not in companion[1]:
@@ -1505,6 +1689,9 @@ def fetch_naefs_bc(
         if decoded is not None and "fc_extrema_window_hours" in decoded
         and np.asarray(pd.isna(decoded["fc_extrema_window_hours"])).all()
     }
+    result.attrs["lead_http_statuses"] = lead_http_statuses
+    result.attrs["lead_deterministic_error"] = lead_deterministic_error
+    result.attrs["deferred_leads"] = sorted(deferred_leads)
     return result
 
 
@@ -3130,14 +3317,143 @@ def _fetch_raw_ecmwf_0p25(
     return rows
 
 
+_GESPR_EXPECTED_UNITS: Final[dict[str, frozenset[str]]] = {
+    "2t": frozenset({"K"}),
+    "10u": frozenset({"m s**-1", "m/s"}),
+    "10v": frozenset({"m s**-1", "m/s"}),
+}
+_GRIB_STEP_UNIT_SECONDS: Final[dict[str, int]] = {
+    "0": 60,
+    "1": 3600,
+    "2": 86400,
+    "10": 10800,
+    "11": 21600,
+    "12": 43200,
+    "13": 1,
+    "h": 3600,
+    "m": 60,
+    "s": 1,
+}
+
+
+def _validate_gespr_decoded(
+    key: str,
+    vals: np.ndarray,
+    meta: Mapping[str, Any],
+    *,
+    valid_mask: np.ndarray | None = None,
+    expected_lead_h: int | None = None,
+    expected_init_utc: pd.Timestamp | dt.datetime | None = None,
+    expected_n_members: int | None = 30,
+) -> None:
+    """Fail-closed GRIB2 spread guard for GEFS `gespr` (`derivedForecast == 2`)."""
+    if not isinstance(meta, Mapping) or not meta:
+        raise ValueError(f"GEFS gespr {key} requires non-empty GRIB2 metadata")
+
+    df_code = meta.get("derivedForecast")
+    if not isinstance(df_code, Integral) or isinstance(df_code, bool) or int(df_code) != 2:
+        raise ValueError(f"GEFS gespr {key} requires integral GRIB2 derivedForecast=2, got {df_code!r}")
+
+    if not matches_grib_field(dict(meta), key):
+        raise ValueError(
+            f"GEFS gespr field mismatch for {key!r}: "
+            f"shortName={meta.get('shortName')!r}, typeOfLevel={meta.get('typeOfLevel')!r}, "
+            f"level={meta.get('level')!r}"
+        )
+
+    step_type = meta.get("stepType")
+    if step_type != "instant":
+        raise ValueError(f"GEFS gespr {key} requires instantaneous stepType='instant', got {step_type!r}")
+
+    allowed_units = _GESPR_EXPECTED_UNITS.get(key)
+    units = meta.get("units")
+    if allowed_units is not None and (not isinstance(units, str) or units.strip() not in allowed_units):
+        raise ValueError(
+            f"GEFS gespr {key} unexpected GRIB2 units {units!r}; expected one of {sorted(allowed_units)}"
+        )
+
+    if expected_lead_h is not None:
+        start_s = meta.get("startStep")
+        end_s = meta.get("endStep")
+        step_range = meta.get("stepRange")
+        step_unit_raw = meta.get("stepUnits")
+        sec_per_unit = _GRIB_STEP_UNIT_SECONDS.get(str(step_unit_raw))
+        if (
+            sec_per_unit is None
+            or isinstance(start_s, bool)
+            or isinstance(end_s, bool)
+            or not all(str(v).isascii() and str(v).isdigit() for v in (start_s, end_s))
+        ):
+            raise ValueError(
+                f"GEFS gespr {key} invalid GRIB2 step metadata: startStep={start_s!r}, "
+                f"endStep={end_s!r}, stepRange={step_range!r}, stepUnits={step_unit_raw!r}"
+            )
+        start_sec = int(start_s) * sec_per_unit
+        end_sec = int(end_s) * sec_per_unit
+        exp_sec = int(expected_lead_h) * 3600
+        if start_sec != end_sec or start_sec != exp_sec or str(step_range) != str(int(start_s)):
+            raise ValueError(
+                f"GEFS gespr {key} forecast lead mismatch: expected {expected_lead_h}h, "
+                f"got startStep={start_s!r}, endStep={end_s!r}, stepRange={step_range!r}, stepUnits={step_unit_raw!r}"
+            )
+
+    if expected_init_utc is not None:
+        init_ts = _to_utc_ts(expected_init_utc)
+        exp_date = int(init_ts.strftime("%Y%m%d"))
+        exp_time = int(init_ts.strftime("%H%M"))
+        d_date = meta.get("dataDate")
+        d_time = meta.get("dataTime")
+        if (
+            not isinstance(d_date, Integral)
+            or isinstance(d_date, bool)
+            or not isinstance(d_time, Integral)
+            or isinstance(d_time, bool)
+            or int(d_date) != exp_date
+            or int(d_time) != exp_time
+        ):
+            raise ValueError(
+                f"GEFS gespr {key} cycle init mismatch: expected {exp_date}/{exp_time:04d}, "
+                f"got dataDate={d_date!r}, dataTime={d_time!r}"
+            )
+
+    n_ens = meta.get("numberOfForecastsInEnsemble")
+    if (
+        not isinstance(n_ens, Integral)
+        or isinstance(n_ens, bool)
+        or int(n_ens) <= 0
+        or (expected_n_members is not None and int(n_ens) != int(expected_n_members))
+    ):
+        raise ValueError(
+            f"GEFS gespr {key} ensemble inventory mismatch: expected {expected_n_members}, got {n_ens!r}"
+        )
+
+    arr = np.asarray(vals, dtype=np.float64)
+    if valid_mask is not None:
+        mask = np.asarray(valid_mask, dtype=bool)
+        if mask.shape != arr.shape:
+            raise ValueError(f"GEFS gespr {key} valid_mask shape mismatch: {mask.shape} != {arr.shape}")
+        arr = arr[mask]
+    if arr.size == 0:
+        raise ValueError(f"GEFS gespr {key} produced empty valid station array")
+    if bool(np.any(~np.isfinite(arr))):
+        raise ValueError(f"GEFS gespr {key} contains non-finite values (NaN/Inf)")
+    if bool(np.any(arr < 0.0)) or bool(np.any(arr > 100.0)):
+        raise ValueError(
+            f"GEFS gespr {key} spread out of physical bounds [0, 100]: "
+            f"min={float(np.min(arr)):.4f}, max={float(np.max(arr)):.4f}"
+        )
+
+
 def _fetch_raw_noaa_idx_model(
-    session: requests.Session,
+    session: requests.Session | None,
     *,
     model_name: str,
     stns: pd.DataFrame,
     init_ts: pd.Timestamp,
     leads: Sequence[int],
     max_workers: int,
+    deadline_utc: pd.Timestamp | dt.datetime | None = None,
+    out_meta: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     ymd = init_ts.strftime("%Y%m%d")
     cc = init_ts.strftime("%H")
@@ -3146,7 +3462,45 @@ def _fetch_raw_noaa_idx_model(
     valid_coord = _valid_station_coord_mask(stns)
     sample_lats = np.where(valid_coord, slats, np.nan)
     sample_lons = np.where(valid_coord, slons, np.nan)
+    deadline_ts = _to_utc_ts(deadline_utc) if deadline_utc is not None else None
+    use_per_worker_sess = session is None
+    cancel_event = threading.Event()
+    active_resps: list[Any] = []
+    active_lock = threading.Lock()
+    lead_http_statuses: dict[tuple[str, int], int] = (
+        out_meta.setdefault("lead_http_statuses", {}) if out_meta is not None else {}
+    )
+    lead_deterministic_error: dict[tuple[str, int], bool] = (
+        out_meta.setdefault("lead_deterministic_error", {}) if out_meta is not None else {}
+    )
+    deferred_leads: set[tuple[str, int]] = (
+        out_meta.setdefault("deferred_leads", set()) if out_meta is not None else set()
+    )
 
+    def _remaining_s() -> float | None:
+        if deadline_ts is None:
+            return None
+        return float((deadline_ts - utc_now()).total_seconds())
+
+    def _deadline_expired() -> bool:
+        if cancel_event.is_set():
+            return True
+        rem = _remaining_s()
+        return rem is not None and rem < MIN_DEADLINE_BUDGET_S
+
+    def _capped_timeout(default_to: tuple[float, float]) -> tuple[float, float]:
+        rem = _remaining_s()
+        return default_to if rem is None else (min(float(default_to[0]), rem), min(float(default_to[1]), rem))
+
+    def _req_kw() -> dict[str, Any]:
+        if deadline_ts is None:
+            return {}
+        kw: dict[str, Any] = {"deadline_utc": deadline_ts, "cancel_event": cancel_event}
+        if request_with_retry is _ORIG_REQUEST_WITH_RETRY:
+            kw.update(active_resps=active_resps, active_lock=active_lock, _in_cancellable_worker=True)
+        return kw
+
+    is_spread_model = False
     if model_name == "noaa_gfs":
         mirrors = NOAA_GFS_MIRRORS
         mshort = "GFS"
@@ -3170,198 +3524,236 @@ def _fetch_raw_noaa_idx_model(
             ("10v", "VGRD", "10 m above ground", False),
             ("sp", "PRES", "surface", False),
         ]
+    elif model_name == "noaa_gefs_spr":
+        mirrors = NOAA_GEFS_MIRRORS
+        mshort = "G_ENS_SPR"
+        is_spread_model = True
+        var_specs = [
+            ("2t", "TMP", "2 m above ground", True),
+            ("10u", "UGRD", "10 m above ground", False),
+            ("10v", "VGRD", "10 m above ground", False),
+        ]
     else:
         raise ValueError(f"Unsupported raw NOAA comparator: {model_name}")
+
+    def _rel_grib_for_lead(lead_h: int) -> str:
+        hhh = f"{int(lead_h):03d}"
+        if model_name == "noaa_gfs":
+            return f"gfs.{ymd}/{cc}/atmos/gfs.t{cc}z.pgrb2.0p25.f{hhh}"
+        if model_name == "noaa_gefs_spr":
+            return f"gefs.{ymd}/{cc}/atmos/pgrb2ap5/gespr.t{cc}z.pgrb2a.0p50.f{hhh}"
+        return f"gefs.{ymd}/{cc}/atmos/pgrb2ap5/geavg.t{cc}z.pgrb2a.0p50.f{hhh}"
+
+    def _mk_row(srow: pd.Series, lead_h: int, vts: pd.Timestamp, lm: Any, seen: pd.Timestamp, done: pd.Timestamp, rsn: str, src: str, url: str) -> dict[str, Any]:
+        return _make_base_row(
+            station_row=srow, model_name=model_name, model_short=mshort, provenance_class="official_raw_nwp",
+            provenance_class_code=1, is_official_agency=True, elevation_adjusted=False, is_spread=is_spread_model,
+            init_ts=init_ts, lead_h=int(lead_h), valid_ts=vts, upstream_lm=lm, first_seen=seen, fetch_done=done,
+            missing_reason=rsn, source=src, source_url=url,
+        )
 
     rows: list[dict[str, Any]] = []
     if not np.any(valid_coord):
         now = utc_now()
-        default_src, default_base = mirrors[0]
+        dsrc, dbase = mirrors[0]
         for lead_h in leads:
-            vts = init_ts + pd.Timedelta(hours=int(lead_h))
-            hhh = f"{int(lead_h):03d}"
-            if model_name == "noaa_gfs":
-                rel_grib = f"gfs.{ymd}/{cc}/atmos/gfs.t{cc}z.pgrb2.0p25.f{hhh}"
-            else:
-                rel_grib = f"gefs.{ymd}/{cc}/atmos/pgrb2ap5/geavg.t{cc}z.pgrb2a.0p50.f{hhh}"
+            vts, rg = init_ts + pd.Timedelta(hours=int(lead_h)), _rel_grib_for_lead(int(lead_h))
             for _, srow in stns.iterrows():
-                rows.append(
-                    _make_base_row(
-                        station_row=srow,
-                        model_name=model_name,
-                        model_short=mshort,
-                        provenance_class="official_raw_nwp",
-                        provenance_class_code=1,
-                        is_official_agency=True,
-                        elevation_adjusted=False,
-                        init_ts=init_ts,
-                        lead_h=int(lead_h),
-                        valid_ts=vts,
-                        upstream_lm=pd.NaT,
-                        first_seen=now,
-                        fetch_done=now,
-                        missing_reason="invalid_coordinates",
-                        source=default_src,
-                        source_url=f"{default_base}/{rel_grib}",
-                    )
-                )
+                rows.append(_mk_row(srow, lead_h, vts, pd.NaT, now, now, "invalid_coordinates", dsrc, f"{dbase}/{rg}"))
         return rows
 
+    req_max_attempts = 1 if (is_spread_model and deadline_ts is not None) else 3
     for lead_h in leads:
         vts = init_ts + pd.Timedelta(hours=int(lead_h))
-        hhh = f"{int(lead_h):03d}"
-        if model_name == "noaa_gfs":
-            rel_grib = f"gfs.{ymd}/{cc}/atmos/gfs.t{cc}z.pgrb2.0p25.f{hhh}"
-        else:
-            rel_grib = f"gefs.{ymd}/{cc}/atmos/pgrb2ap5/geavg.t{cc}z.pgrb2a.0p50.f{hhh}"
+        rel_grib = _rel_grib_for_lead(int(lead_h))
         rel_idx = f"{rel_grib}.idx"
-
         used_src, used_base = mirrors[0]
-        idx_rec: HttpResponseRecord | None = None
-        entries: list[dict[str, Any]] = []
-        for src, base in mirrors:
-            rec = request_with_retry(session, "GET", f"{base}/{rel_idx}", timeout=(10.0, 30.0), max_attempts=3)
-            idx_rec = rec
-            used_src, used_base = src, base
-            if rec.error_reason == "ok":
-                if not rec.content or not rec.content.strip():
-                    idx_rec = HttpResponseRecord(
-                        status_code=rec.status_code,
-                        content=rec.content,
-                        headers=rec.headers,
-                        url=rec.url,
-                        wall_clock_seen_utc=rec.wall_clock_seen_utc,
-                        error_reason="decode_error",
-                        error_detail="Empty NOAA .idx body",
-                    )
-                    continue
-                parsed_idx = parse_noaa_idx_ranges(rec.content.decode("utf-8", errors="replace"))
-                if parsed_idx:
-                    entries = parsed_idx
-                    break
-                idx_rec = HttpResponseRecord(
-                    status_code=rec.status_code,
-                    content=rec.content,
-                    headers=rec.headers,
-                    url=rec.url,
-                    wall_clock_seen_utc=rec.wall_clock_seen_utc,
-                    error_reason="decode_error",
-                    error_detail="Unparseable or empty NOAA .idx manifest",
-                )
-
-        assert idx_rec is not None
-        if idx_rec.error_reason != "ok" or not entries:
+        if _deadline_expired():
+            deferred_leads.add((model_name, int(lead_h)))
             done = utc_now()
-            idx_reason = idx_rec.error_reason if idx_rec.error_reason != "ok" else "decode_error"
             for i, (_, srow) in enumerate(stns.iterrows()):
-                row_reason = "invalid_coordinates" if not valid_coord[i] else idx_reason
-                rows.append(
-                    _make_base_row(
-                        station_row=srow,
-                        model_name=model_name,
-                        model_short=mshort,
-                        provenance_class="official_raw_nwp",
-                        provenance_class_code=1,
-                        is_official_agency=True,
-                        elevation_adjusted=False,
-                        init_ts=init_ts,
-                        lead_h=int(lead_h),
-                        valid_ts=vts,
-                        upstream_lm=pd.NaT,
-                        first_seen=done,
-                        fetch_done=done,
-                        missing_reason=row_reason,
-                        source=used_src,
-                        source_url=idx_rec.url,
-                    )
-                )
+                rows.append(_mk_row(srow, lead_h, vts, pd.NaT, done, done, "invalid_coordinates" if not valid_coord[i] else "timeout", used_src, f"{used_base}/{rel_idx}"))
             continue
 
-        matched_specs: list[tuple[str, bool, dict[str, Any]]] = []
-        for key, var, lvl, req in var_specs:
-            hit = match_noaa_idx_entry(entries, var=var, level=lvl, lead_hours=int(lead_h))
-            if hit is not None:
-                matched_specs.append((key, req, hit))
+        _mk_to_rec = lambda u, d, att=True: HttpResponseRecord(None, b"", {}, u, utc_now(), "timeout", d, attempted_http=att)
 
+        idx_http_evt = threading.Event()
+
+        def _fetch_idx_task(_lh: int) -> tuple[HttpResponseRecord, list[dict[str, Any]], str, str, list[int | None], list[str], bool, bool, int]:
+            idx_rec_l: HttpResponseRecord | None = None
+            entries_l: list[dict[str, Any]] = []
+            u_src, u_base = mirrors[0]
+            statuses_l, reasons_l, skipped_dl, had_dec_err, http_calls_l = [], [], False, False, 0
+            local_sess = build_http_session(ipv4_only=False, pool_maxsize=1) if use_per_worker_sess else session
+            assert local_sess is not None
+            try:
+                for src, base in mirrors:
+                    if _deadline_expired():
+                        skipped_dl = True
+                        if idx_rec_l is None:
+                            idx_rec_l = _mk_to_rec(f"{base}/{rel_idx}", "deadline_exceeded", False)
+                        break
+                    rkw = _req_kw()
+                    if request_with_retry is _ORIG_REQUEST_WITH_RETRY:
+                        rkw["http_entered_event"] = idx_http_evt
+                    else:
+                        idx_http_evt.set()
+                    rec = request_with_retry(local_sess, "GET", f"{base}/{rel_idx}", timeout=_capped_timeout((10.0, 30.0)), max_attempts=req_max_attempts, **rkw)
+                    if not getattr(rec, "attempted_http", True):
+                        skipped_dl, idx_rec_l, u_src, u_base = True, rec, src, base
+                        break
+                    http_calls_l += 1
+                    if deadline_ts is not None and (utc_now() > deadline_ts or cancel_event.is_set() or (pd.notna(rec.wall_clock_seen_utc) and rec.wall_clock_seen_utc > deadline_ts)):
+                        skipped_dl, idx_rec_l, u_src, u_base = True, _mk_to_rec(f"{base}/{rel_idx}", "deadline_exceeded_post_idx", True), src, base
+                        break
+                    idx_rec_l, u_src, u_base = rec, src, base
+                    statuses_l.append(getattr(rec, "status_code", None))
+                    if rec.error_reason == "ok":
+                        parsed_idx = parse_noaa_idx_ranges(rec.content.decode("utf-8", errors="replace")) if (rec.content and rec.content.strip()) else []
+                        if parsed_idx:
+                            entries_l = parsed_idx
+                            reasons_l.append("ok")
+                            break
+                        had_dec_err = True
+                        reasons_l.append("decode_error")
+                        idx_rec_l = HttpResponseRecord(rec.status_code, rec.content, rec.headers, rec.url, rec.wall_clock_seen_utc, "decode_error", "Empty or unparseable NOAA .idx manifest")
+                    else:
+                        reasons_l.append(rec.error_reason)
+                assert idx_rec_l is not None
+                return idx_rec_l, entries_l, u_src, u_base, statuses_l, reasons_l, skipped_dl, had_dec_err, http_calls_l
+            finally:
+                if use_per_worker_sess:
+                    local_sess.close()
+
+        idx_rec, entries, used_src, used_base, idx_statuses, idx_reasons, idx_skipped_on_deadline, idx_had_decode_error, idx_http_calls = _run_cancellable_pool(
+            _fetch_idx_task, [int(lead_h)], workers=1, deadline_ts=deadline_ts, cancel_event=cancel_event,
+            on_timeout=lambda _lh, un: (_mk_to_rec(f"{mirrors[0][1]}/{rel_idx}", "deadline_exceeded", not un), [], mirrors[0][0], mirrors[0][1], [], [], True, False, 0 if un else 1),
+            active_resps=active_resps, active_lock=active_lock, attempted_events=[idx_http_evt],
+        )[0]
+
+        if idx_rec.error_reason != "ok" or not entries:
+            done, mkey = utc_now(), (model_name, int(lead_h))
+            if idx_skipped_on_deadline and idx_http_calls == 0:
+                deferred_leads.add(mkey)
+                idx_reason = "timeout"
+            elif idx_skipped_on_deadline:
+                idx_reason = "timeout"
+                lead_deterministic_error[mkey] = False
+            else:
+                tr_reason = _has_transient_mirror_failure(idx_reasons, idx_statuses)
+                if tr_reason is not None:
+                    idx_reason, lead_deterministic_error[mkey] = tr_reason, False
+                else:
+                    idx_reason = "decode_error" if idx_had_decode_error else (idx_rec.error_reason if idx_rec.error_reason != "ok" else "decode_error")
+                    sel_st = _select_final_http_status(idx_statuses, had_decode_error=idx_had_decode_error)
+                    if sel_st is not None:
+                        lead_http_statuses[mkey] = sel_st
+                    lead_deterministic_error[mkey] = True
+            for i, (_, srow) in enumerate(stns.iterrows()):
+                rows.append(_mk_row(srow, lead_h, vts, pd.NaT, done, done, "invalid_coordinates" if not valid_coord[i] else idx_reason, used_src, idx_rec.url))
+            continue
+
+        matched_specs = [(k, req, hit) for k, var, lvl, req in var_specs if (hit := match_noaa_idx_entry(entries, var=var, level=lvl, lead_hours=int(lead_h))) is not None]
         mirror_order = [(used_src, used_base)] + [(s, b) for s, b in mirrors if s != used_src]
 
-        def _fetch_var(
-            item: tuple[str, bool, dict[str, Any]],
-        ) -> tuple[str, bool, np.ndarray | None, pd.Timestamp, pd.Timestamp, str, str, str]:
+        def _fetch_var(item: tuple[str, bool, dict[str, Any]]) -> tuple[str, bool, np.ndarray | None, pd.Timestamp, pd.Timestamp, str, str, str, int | None, bool, pd.Timestamp]:
             key, req, entry = item
             start_b = int(entry["start_byte"])
             end_b = int(entry["end_byte"]) if entry["end_byte"] is not None else None
             expected_len = (end_b - start_b + 1) if end_b is not None else None
             rng = f"bytes={start_b}-{end_b}" if end_b is not None else f"bytes={start_b}-"
             last_rec: HttpResponseRecord | None = None
-            last_reason = "network_error"
-            last_src, last_url = used_src, f"{used_base}/{rel_grib}"
-            had_decode_error = False
-            for m_src, m_base in mirror_order:
-                m_url = f"{m_base}/{rel_grib}"
-                rec = request_with_retry(
-                    session, "GET", m_url, headers={"Range": rng}, timeout=(10.0, 35.0), max_attempts=3
-                )
-                last_rec, last_src, last_url = rec, m_src, m_url
-                if rec.error_reason != "ok":
-                    last_reason = rec.error_reason
-                    continue
-                # Strict Range-GET, expected_len & GRIB2 magic integrity guard: NEVER decode a full HTTP 200
-                # file starting at byte 0 when start_byte > 0 or a truncated partial Range response!
-                if (
-                    (start_b > 0 and rec.status_code != 206)
-                    or rec.status_code not in (200, 206)
-                    or not rec.content
-                    or len(rec.content) < 20
-                    or (expected_len is not None and len(rec.content) < expected_len)
-                    or rec.content[:4] != b"GRIB"
-                ):
-                    had_decode_error = True
-                    last_reason = "decode_error"
-                    continue
-                try:
-                    vals, meta = decode_regular_ll_grib2_message(rec.content, sample_lats, sample_lons)
-                    if key == "tcc":
-                        vals = normalize_cloud_pct(vals, input_unit=meta.get("units", "%"))
-                    return (
-                        key,
-                        req,
-                        vals,
-                        parse_http_last_modified(rec.headers.get("Last-Modified")),
-                        rec.wall_clock_seen_utc,
-                        "ok",
-                        m_src,
-                        m_url,
-                    )
-                except Exception:
-                    had_decode_error = True
-                    last_reason = "decode_error"
-                    continue
-            seen_ts_fail = last_rec.wall_clock_seen_utc if last_rec is not None else utc_now()
-            final_reason = "decode_error" if had_decode_error else last_reason
-            return key, req, None, pd.NaT, seen_ts_fail, final_reason, last_src, last_url
+            last_reason, last_src, last_url = "network_error", used_src, f"{used_base}/{rel_grib}"
+            had_dec, skip_dl, m_statuses, m_reasons = False, False, [], []
+            local_sess = build_http_session(ipv4_only=False, pool_maxsize=1) if use_per_worker_sess else session
+            assert local_sess is not None
+            try:
+                for m_src, m_base in mirror_order:
+                    if _deadline_expired():
+                        skip_dl, last_reason = True, "timeout"
+                        break
+                    m_url = f"{m_base}/{rel_grib}"
+                    rec = request_with_retry(local_sess, "GET", m_url, headers={"Range": rng}, timeout=_capped_timeout((10.0, 35.0)), max_attempts=req_max_attempts, **_req_kw())
+                    if not getattr(rec, "attempted_http", True) or (deadline_ts is not None and (utc_now() > deadline_ts or cancel_event.is_set() or (pd.notna(rec.wall_clock_seen_utc) and rec.wall_clock_seen_utc > deadline_ts))):
+                        skip_dl, last_reason, last_src, last_url = True, "timeout", m_src, m_url
+                        break
+                    last_rec, last_src, last_url = rec, m_src, m_url
+                    m_statuses.append(getattr(rec, "status_code", None))
+                    if rec.error_reason != "ok":
+                        last_reason = rec.error_reason
+                        m_reasons.append(rec.error_reason)
+                        continue
+                    if (start_b > 0 and rec.status_code != 206) or rec.status_code not in (200, 206) or not rec.content or len(rec.content) < 20 or (expected_len is not None and len(rec.content) != expected_len) or rec.content[:4] != b"GRIB":
+                        had_dec, last_reason = True, "decode_error"
+                        m_reasons.append("decode_error")
+                        continue
+                    if deadline_ts is not None and (utc_now() > deadline_ts or cancel_event.is_set()):
+                        skip_dl, last_reason = True, "timeout"
+                        break
+                    try:
+                        if is_spread_model:
+                            vals, meta = decode_regular_ll_grib2_message(rec.content, sample_lats, sample_lons, expected_derived_forecast=2)
+                            _validate_gespr_decoded(key, vals, meta, valid_mask=valid_coord, expected_lead_h=int(lead_h), expected_init_utc=init_ts, expected_n_members=30)
+                        else:
+                            vals, meta = decode_regular_ll_grib2_message(rec.content, sample_lats, sample_lons)
+                            if key == "tcc":
+                                vals = normalize_cloud_pct(vals, input_unit=meta.get("units", "%"))
+                        comp_ts = utc_now()
+                        if deadline_ts is not None and (comp_ts > deadline_ts or cancel_event.is_set()):
+                            skip_dl, last_reason = True, "timeout"
+                            break
+                        return key, req, vals, parse_http_last_modified(rec.headers.get("Last-Modified")), rec.wall_clock_seen_utc, "ok", m_src, m_url, getattr(rec, "status_code", None), False, comp_ts
+                    except Exception:
+                        if deadline_ts is not None and (utc_now() > deadline_ts or cancel_event.is_set()):
+                            skip_dl, last_reason = True, "timeout"
+                            break
+                        had_dec, last_reason = True, "decode_error"
+                        m_reasons.append("decode_error")
+                        continue
+                now_f = utc_now()
+                seen_f = last_rec.wall_clock_seen_utc if last_rec is not None else now_f
+                if skip_dl:
+                    return key, req, None, pd.NaT, now_f, "timeout", last_src, last_url, None, False, now_f
+                tr_r = _has_transient_mirror_failure(m_reasons, m_statuses)
+                if tr_r is not None:
+                    return key, req, None, pd.NaT, seen_f, tr_r, last_src, last_url, None, False, now_f
+                return key, req, None, pd.NaT, seen_f, ("decode_error" if had_dec else last_reason), last_src, last_url, _select_final_http_status(m_statuses, had_decode_error=had_dec), True, now_f
+            finally:
+                if use_per_worker_sess:
+                    local_sess.close()
 
         workers = max(1, min(int(max_workers), MAX_HTTP_THREADS, max(1, len(matched_specs))))
-        if workers <= 1 or len(matched_specs) <= 1:
-            var_results = [_fetch_var(it) for it in matched_specs]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                var_results = list(ex.map(_fetch_var, matched_specs))
+        var_results = _run_cancellable_pool(
+            _fetch_var, matched_specs, workers=workers, deadline_ts=deadline_ts, cancel_event=cancel_event,
+            on_timeout=lambda it, _c: (it[0], it[1], None, pd.NaT, utc_now(), "timeout", used_src, f"{used_base}/{rel_grib}", None, False, utc_now()),
+            active_resps=active_resps, active_lock=active_lock,
+        )
 
         decoded: dict[str, np.ndarray] = {}
         times: dict[str, PayloadArrival] = {}
         req_reason = "ok"
         grib_src = used_src
         grib_url = f"{used_base}/{rel_grib}"
-        for key, req, vals, lm, seen, reason, m_src, m_url in var_results:
-            if reason == "ok" and vals is not None:
+        for key, req, vals, lm, seen, reason, m_src, m_url, var_status, var_det, comp_ts in var_results:
+            post_dl = deadline_ts is not None and (
+                (pd.notna(seen) and seen > deadline_ts)
+                or (pd.notna(comp_ts) and comp_ts > deadline_ts)
+            )
+            if reason == "ok" and vals is not None and not post_dl:
                 decoded[key] = vals
                 times[key] = lm, seen
                 if key == "2t":
                     grib_src, grib_url = m_src, m_url
             elif req:
-                req_reason = reason
+                req_reason = "timeout" if post_dl else reason
                 grib_src, grib_url = m_src, m_url
+                mkey = (model_name, int(lead_h))
+                if post_dl:
+                    lead_deterministic_error[mkey] = False
+                else:
+                    if var_status is not None:
+                        lead_http_statuses[mkey] = int(var_status)
+                    lead_deterministic_error[mkey] = bool(var_det)
 
         if "2t" not in decoded and req_reason == "ok":
             req_reason = "decode_error"
@@ -3390,6 +3782,7 @@ def _fetch_raw_noaa_idx_model(
                 provenance_class_code=1,
                 is_official_agency=True,
                 elevation_adjusted=False,
+                is_spread=is_spread_model,
                 init_ts=init_ts,
                 lead_h=int(lead_h),
                 valid_ts=vts,
@@ -3402,19 +3795,49 @@ def _fetch_raw_noaa_idx_model(
                 source_url=grib_url,
             )
             if row_reason == "ok":
-                r["forecast_t2m_c"] = float(decoded["2t"][i] - 273.15)
-                r["fc_dpt_c"] = float(decoded["2d"][i] - 273.15) if "2d" in decoded else np.nan
-                r["fc_rh_pct"] = float(decoded["rh"][i]) if "rh" in decoded else np.nan
-                r["fc_cloud_pct"] = float(tcc_pct[i]) if tcc_pct is not None else np.nan
-                r["fc_sp_hpa"] = float(decoded["sp"][i] / 100.0) if "sp" in decoded else np.nan
-                if "10u" in decoded and "10v" in decoded:
-                    u, v = float(decoded["10u"][i]), float(decoded["10v"][i])
-                    w = float(math.hypot(u, v))
-                    r["fc_u10_ms"] = u
-                    r["fc_v10_ms"] = v
-                    r["fc_wind_ms"] = w
-                    r["fc_wind_raw_ms"] = w
-                r["n_members"] = 30 if model_name == "noaa_gefs_avg" else 1
+                if is_spread_model:
+                    # GEFS gespr standard deviation: ΔK == Δ°C (ZERO -273.15 subtraction!).
+                    # Keep ALL physical point-forecast state columns strictly NaN/NA.
+                    r["forecast_t2m_c"] = np.nan
+                    r["fc_t2m_spread_c"] = float(decoded["2t"][i])
+                    r["fc_tmax_c"] = np.nan
+                    r["fc_tmin_c"] = np.nan
+                    r["fc_extrema_window_hours"] = pd.NA
+                    r["fc_wind_ms"] = np.nan
+                    r["fc_wind_raw_ms"] = np.nan
+                    r["fc_u10_ms"] = np.nan
+                    r["fc_v10_ms"] = np.nan
+                    r["fc_wind_dir_deg"] = np.nan
+                    if (
+                        "10u" in decoded
+                        and "10v" in decoded
+                        and np.isfinite(decoded["10u"][i])
+                        and np.isfinite(decoded["10v"][i])
+                    ):
+                        r["fc_wind_err_est_ms"] = float(
+                            math.hypot(float(decoded["10u"][i]), float(decoded["10v"][i]))
+                        )
+                    else:
+                        r["fc_wind_err_est_ms"] = np.nan
+                    r["fc_dpt_c"] = np.nan
+                    r["fc_rh_pct"] = np.nan
+                    r["fc_cloud_pct"] = np.nan
+                    r["fc_sp_hpa"] = np.nan
+                    r["n_members"] = 30
+                else:
+                    r["forecast_t2m_c"] = float(decoded["2t"][i] - 273.15)
+                    r["fc_dpt_c"] = float(decoded["2d"][i] - 273.15) if "2d" in decoded else np.nan
+                    r["fc_rh_pct"] = float(decoded["rh"][i]) if "rh" in decoded else np.nan
+                    r["fc_cloud_pct"] = float(tcc_pct[i]) if tcc_pct is not None else np.nan
+                    r["fc_sp_hpa"] = float(decoded["sp"][i] / 100.0) if "sp" in decoded else np.nan
+                    if "10u" in decoded and "10v" in decoded:
+                        u, v = float(decoded["10u"][i]), float(decoded["10v"][i])
+                        w = float(math.hypot(u, v))
+                        r["fc_u10_ms"] = u
+                        r["fc_v10_ms"] = v
+                        r["fc_wind_ms"] = w
+                        r["fc_wind_raw_ms"] = w
+                    r["n_members"] = 30 if model_name == "noaa_gefs_avg" else 1
             rows.append(r)
 
     return rows
@@ -3428,8 +3851,9 @@ def fetch_raw_nwp_comparators(
     models: Sequence[str] = ("ecmwf_aifs_single", "ecmwf_ifs_hres", "noaa_gfs", "noaa_gefs_avg"),
     max_workers: int = 4,
     session: requests.Session | None = None,
+    deadline_utc: pd.Timestamp | dt.datetime | None = None,
 ) -> pd.DataFrame:
-    """Fetch raw `0.25°`/`0.50°` official NWP comparators including GFS Block-A surface aux (`RH, TCDC, U10/V10`)."""
+    """Fetch raw `0.25°`/`0.50°` official NWP comparators including GFS Block-A surface aux (`RH, TCDC, U10/V10`) and GEFS `gespr` spread."""
     stns = normalize_stations_df(stations_df)
     lead_list = [int(h) for h in leads]
     model_list = [str(m) for m in models]
@@ -3439,12 +3863,18 @@ def fetch_raw_nwp_comparators(
     init_ts = _to_utc_ts(init_utc)
     own_sess = session is None
     workers = max(1, min(int(max_workers), MAX_HTTP_THREADS))
-    sess = session or build_http_session(ipv4_only=False, pool_maxsize=workers)
+    need_shared_sess = any(
+        (m in ("ecmwf_aifs_single", "ecmwf_ifs_hres")) or (deadline_utc is None)
+        for m in model_list
+    )
+    sess = session if not own_sess else (build_http_session(ipv4_only=False, pool_maxsize=workers) if need_shared_sess else None)
     all_rows: list[dict[str, Any]] = []
+    noaa_meta: dict[str, Any] = {"lead_http_statuses": {}, "lead_deterministic_error": {}, "deferred_leads": set()}
 
     try:
         for m in model_list:
             if m in ("ecmwf_aifs_single", "ecmwf_ifs_hres"):
+                assert sess is not None
                 all_rows.extend(
                     _fetch_raw_ecmwf_0p25(
                         sess,
@@ -3455,24 +3885,34 @@ def fetch_raw_nwp_comparators(
                         max_workers=workers,
                     )
                 )
-            elif m in ("noaa_gfs", "noaa_gefs_avg"):
+            elif m in ("noaa_gfs", "noaa_gefs_avg", "noaa_gefs_spr"):
+                noaa_kw: dict[str, Any] = {"out_meta": noaa_meta}
+                if deadline_utc is not None:
+                    noaa_kw["deadline_utc"] = deadline_utc
+                # When owning the session under a deadline, pass session=None so workers create/close private sessions cleanly.
+                noaa_sess = None if (own_sess and deadline_utc is not None) else sess
                 all_rows.extend(
                     _fetch_raw_noaa_idx_model(
-                        sess,
+                        noaa_sess,
                         model_name=m,
                         stns=stns,
                         init_ts=init_ts,
                         leads=lead_list,
                         max_workers=workers,
+                        **noaa_kw,
                     )
                 )
             else:
                 raise ValueError(f"Unsupported raw NWP comparator model: {m!r}")
     finally:
-        if own_sess:
+        if own_sess and sess is not None:
             sess.close()
 
-    return normalize_unified_forecast_df(all_rows)
+    out_df = normalize_unified_forecast_df(all_rows)
+    out_df.attrs["lead_http_statuses"] = dict(noaa_meta["lead_http_statuses"])
+    out_df.attrs["lead_deterministic_error"] = dict(noaa_meta["lead_deterministic_error"])
+    out_df.attrs["deferred_leads"] = sorted(noaa_meta["deferred_leads"])
+    return out_df
 
 
 __all__ = [

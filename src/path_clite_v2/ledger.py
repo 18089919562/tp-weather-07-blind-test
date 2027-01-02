@@ -567,6 +567,20 @@ def _validate_entry_metadata(
             obj["models_partially_excluded_cutoff"], included_set=inc, excluded_set=exc, line_no=idx,
         ))
 
+    _v2_spread_only = {"noaa_gefs_spr", "naefs_bc_gespr"}
+    if is_v2:
+        for field_name in ("models_included", "models_excluded_cutoff", "models_missing_other"):
+            raw_list = obj.get(field_name)
+            if isinstance(raw_list, list):
+                bad_spread = sorted(
+                    {s.strip().lower() for s in raw_list if isinstance(s, str)} & _v2_spread_only
+                )
+                if bad_spread:
+                    errors.append(
+                        f"Line {idx}: L7 violation: diagnostic-only spread model(s) {bad_spread} "
+                        f"must not appear in v2 {field_name}"
+                    )
+
     rows = obj["snapshot_rows"]
     if is_v2 and rows == 0 and obj.get("models_missing_other") != []:
         errors.append(f"Line {idx}: L7 violation: non-cutoff missing leads in an empty snapshot")

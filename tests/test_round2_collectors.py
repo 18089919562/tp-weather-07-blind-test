@@ -164,19 +164,23 @@ def test_naefs_geavg_waits_for_each_contributing_stat(monkeypatch, missing):
     assert STAMPS <= set(rows)
     rows = normalize_live_forecasts_v2_df(rows).set_index("model_name")
     avg = rows.loc["naefs_bc_geavg"]
+    spr = rows.loc["naefs_bc_gespr"]
+    # Point quantiles ge10pt/ge50pt/ge90pt merge into geavg; optional diagnostic gespr stays strictly isolated (B-03-R5-4).
     assert avg.wall_clock_first_seen_utc == avg.t2m_first_seen_utc == seen["ge90pt"]
-    assert avg.wind_first_seen_utc == LATE and avg.fc_wind_err_est_ms == 3.5
+    assert avg.wind_first_seen_utc == EARLY and pd.isna(avg.fc_wind_err_est_ms) and pd.isna(avg.fc_t2m_spread_c)
+    assert spr.wind_first_seen_utc == LATE and spr.fc_wind_err_est_ms == 3.5 and spr.fc_t2m_spread_c == 2.5
     assert avg.extrema_first_seen_utc == avg.aux_first_seen_utc == EARLY
     assert avg.extrema_upstream_lm_utc == avg.aux_upstream_lm_utc == EARLY
-    assert avg[list(FORECAST_FIELD_GROUPS["t2m"])].notna().all()
-    if missing:
+    assert avg[["forecast_t2m_c", "fc_t2m_p10_c", "fc_t2m_p50_c", "fc_t2m_p90_c"]].notna().all()
+    if missing == "ge50pt":
         assert pd.isna(avg.t2m_upstream_lm_utc) and pd.isna(avg.upstream_last_modified_utc)
     else:
         assert avg.t2m_upstream_lm_utc == avg.upstream_last_modified_utc == seen["ge90pt"]
+    assert avg.wind_upstream_lm_utc == EARLY
     if missing == "gespr":
-        assert pd.isna(avg.wind_upstream_lm_utc)
+        assert pd.isna(spr.wind_upstream_lm_utc) and pd.isna(spr.t2m_upstream_lm_utc)
     else:
-        assert avg.wind_upstream_lm_utc == LATE
+        assert spr.wind_upstream_lm_utc == LATE and spr.t2m_upstream_lm_utc == LATE
     for stat in set(seen) - {"geavg"}:
         assert rows.loc[f"naefs_bc_{stat}", "t2m_first_seen_utc"] == seen[stat]
     assert "naefs_bc_geavg" not in set(apply_cutoff_gate(rows.reset_index(), INIT, "fast", STRICT).admitted_df.model_name)
@@ -400,7 +404,7 @@ def test_stale_naefs_mean_cannot_be_promoted_by_fresh_median_or_spread(monkeypat
     raw = pp.fetch_naefs_bc(STATIONS, INIT, [24], stats=["geavg", "ge50pt", "gespr"], session=object())
     avg = raw.loc[raw.model_name.eq("naefs_bc_geavg")]
     assert len(avg) == 1 and avg.fc_t2m_p50_c.iat[0] == 2.5
-    assert avg.t2m_upstream_lm_utc.iat[0] == avg.wind_upstream_lm_utc.iat[0] == FRESH_LM
+    assert avg.t2m_upstream_lm_utc.iat[0] == FRESH_LM and avg.wind_upstream_lm_utc.iat[0] == STALE_LM
     assert avg.availability_tier.iat[0] == avg.t2m_availability_tier.iat[0] == avg.wind_availability_tier.iat[0] == CATCHUP
     for channel in ("fast", "full"):
         assert apply_cutoff_gate(avg, INIT, channel, STRICT).admitted_df.empty

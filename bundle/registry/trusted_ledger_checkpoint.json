@@ -10,7 +10,7 @@
       "entry_sha256": "7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191"
     }
   ],
-  "ledger_commit": "dc291544721848880bcfa8673f53a27b42239e79",
+  "ledger_commit": "ade12528b9b6b7a6fc3e9eadd3d9082287ee7587",
   "n_entries": 21,
   "v2_start_seq": 21,
   "head_sha256": "7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191",

@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import datetime as dt
 import email.utils
+import http.client
+import inspect
 import math
 import socket
 import struct
 import sys
+import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Final
+from numbers import Integral
+from typing import Any, Final, Sequence
 
 import eccodes
 import numpy as np
@@ -26,15 +30,20 @@ from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import (
     ConnectTimeoutError,
+    HTTPError as Urllib3HTTPError,
     LocationParseError,
     NameResolutionError,
     NewConnectionError,
+    ReadTimeoutError,
+    TimeoutError as Urllib3TimeoutError,
 )
 
 from tp07_eval.common.config import to_utc_ns
 
 DEFAULT_USER_AGENT: Final[str] = "tp07-eval-official-pp/1.0 (+public-research; contact=connectpointerror@gmail.com)"
 MAX_HTTP_THREADS: Final[int] = 4
+MIN_DEADLINE_BUDGET_S: Final[float] = 0.001
+_ORIG_TIME_SLEEP: Final[Any] = time.sleep
 RETRYABLE_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
 WALLCLOCK_VERIFIED_WINDOW_S: Final[float] = 3600.0
 AVAILABILITY_TIERS: Final[frozenset[str]] = frozenset(
@@ -180,6 +189,116 @@ class HttpResponseRecord:
     wall_clock_seen_utc: pd.Timestamp
     error_reason: str
     error_detail: str | None = None
+    attempted_http: bool = True
+
+
+def _supports_stream(session: Any) -> bool:
+    if isinstance(session, requests.Session):
+        return True
+    try:
+        ps = inspect.signature(session.request).parameters
+        return "stream" in ps or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def _response_sockets(resp: Any) -> tuple[Any, ...]:
+    raw = getattr(resp, "raw", None)
+    if raw is None:
+        return ()
+    out: list[Any] = []
+    for sock in (
+        getattr(getattr(raw, "_connection", None), "sock", None),
+        getattr(getattr(getattr(getattr(raw, "_fp", None), "fp", None), "raw", None), "_sock", None),
+    ):
+        if sock is not None and sock not in out:
+            out.append(sock)
+    return tuple(out)
+
+
+def _set_response_socket_timeout(resp: Any, timeout_s: float) -> None:
+    if timeout_s <= 0.0:
+        return
+    eff = max(float(timeout_s), 1e-4)
+    for sock in _response_sockets(resp):
+        if hasattr(sock, "settimeout"):
+            try:
+                sock.settimeout(eff)
+                return
+            except OSError:
+                pass
+
+
+def _abort_response_sockets(resp: Any) -> None:
+    """Cross-thread safe socket abort ONLY (never calls resp.close() from a foreign thread)."""
+    for sock in _response_sockets(resp):
+        for mname, args in (("shutdown", (socket.SHUT_RDWR,)), ("close", ())):
+            fn = getattr(sock, mname, None)
+            if callable(fn):
+                try:
+                    fn(*args)
+                except Exception:
+                    pass
+
+
+def _spawn_socket_abort(resps: Sequence[Any]) -> None:
+    """Offload socket aborts to a daemon thread with bounded 5ms join so blocking doubles never stall callers."""
+    if not resps:
+        return
+    snap = tuple(resps)
+
+    def _run() -> None:
+        for r in snap:
+            _abort_response_sockets(r)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(timeout=0.005)
+
+
+def _close_response_quietly(resp: Any, *, abort_sockets: bool = False) -> None:
+    """Worker-owned response cleanup (called strictly by the worker thread that owns `resp`)."""
+    if abort_sockets:
+        _abort_response_sockets(resp)
+    fn = getattr(resp, "close", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Detect direct or wrapped timeout exceptions (e.g. requests ConnectionError wrapping urllib3 ReadTimeoutError)."""
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(
+            cur,
+            (
+                TimeoutError,
+                socket.timeout,
+                requests.exceptions.Timeout,
+                Urllib3TimeoutError,
+                ReadTimeoutError,
+                ConnectTimeoutError,
+            ),
+        ):
+            return True
+        if "timeout" in type(cur).__name__.lower() or "timed out" in str(cur).lower():
+            return True
+        for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
+            if isinstance(nxt, BaseException):
+                stack.append(nxt)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
 
 
 def request_with_retry(
@@ -193,131 +312,291 @@ def request_with_retry(
     max_attempts: int = 4,
     backoff_base_s: float = 1.5,
     backoff_max_s: float = 15.0,
+    deadline_utc: pd.Timestamp | dt.datetime | None = None,
+    cancel_event: threading.Event | None = None,
+    active_resps: list[Any] | None = None,
+    active_lock: threading.Lock | None = None,
+    http_entered_event: threading.Event | None = None,
+    _in_cancellable_worker: bool = False,
 ) -> HttpResponseRecord:
     """Execute HTTP request with exponential backoff on `429/500/502/503/504`/network/TLS errors.
 
-    NEVER retries `400`, `403`, or `404` responses.
+    NEVER retries `400`, `403`, or `404` responses. When `deadline_utc` is supplied, enforces a
+    cancellable absolute deadline across connect, headers, unbuffered body reads, and retry backoffs
+    without rounding sub-millisecond budgets upward, and rejects any response arriving after expiry.
     """
     attempts = max(1, int(max_attempts))
     last_record: HttpResponseRecord | None = None
+    deadline_ts: pd.Timestamp | None = None
+    if deadline_utc is not None:
+        dl = pd.Timestamp(deadline_utc)
+        if dl.tzinfo is None:
+            dl = dl.tz_localize("UTC")
+        else:
+            dl = dl.tz_convert("UTC")
+        deadline_ts = dl.as_unit("ns")
 
-    for attempt in range(attempts):
+    def _remaining_s() -> float | None:
+        if deadline_ts is None:
+            return None
+        return float((deadline_ts - utc_now()).total_seconds())
+
+    local_cancel = threading.Event()
+    resp_list = active_resps if active_resps is not None else []
+    resp_lock = active_lock if active_lock is not None else threading.Lock()
+
+    def _cancelled() -> bool:
+        return local_cancel.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _timeout_record(detail: str, *, attempted_http: bool = True) -> HttpResponseRecord:
+        return HttpResponseRecord(
+            status_code=None,
+            content=b"",
+            headers={},
+            url=url,
+            wall_clock_seen_utc=utc_now(),
+            error_reason="timeout",
+            error_detail=detail,
+            attempted_http=attempted_http,
+        )
+
+    def _effective_timeout(rem: float | None) -> tuple[float, float] | float:
+        if rem is None:
+            return timeout
+        if isinstance(timeout, tuple):
+            return (min(float(timeout[0]), rem), min(float(timeout[1]), rem))
+        return min(float(timeout), rem)
+
+    def _sleep_within_deadline(sleep_s: float) -> bool:
+        if _cancelled():
+            return False
+        rem = _remaining_s()
+        if rem is None:
+            if cancel_event is not None and time.sleep is _ORIG_TIME_SLEEP:
+                return not cancel_event.wait(sleep_s)
+            time.sleep(sleep_s)
+            return not _cancelled()
+        if rem < MIN_DEADLINE_BUDGET_S or sleep_s >= rem - MIN_DEADLINE_BUDGET_S:
+            return False
+        if cancel_event is not None and time.sleep is _ORIG_TIME_SLEEP:
+            if cancel_event.wait(sleep_s):
+                return False
+        else:
+            time.sleep(sleep_s)
+        if _cancelled():
+            return False
+        rem_after = _remaining_s()
+        return rem_after is None or rem_after >= MIN_DEADLINE_BUDGET_S
+
+    method_u = method.upper()
+    use_stream = (deadline_ts is not None) and (method_u != "HEAD") and _supports_stream(session)
+    caller_read_to = float(timeout[1]) if isinstance(timeout, tuple) else float(timeout)
+
+    def _cap_read_to(rem_val: float) -> float:
+        return min(caller_read_to, max(float(rem_val), 1e-4))
+
+    def _register_resp(r: Any) -> None:
+        with resp_lock:
+            resp_list.append(r)
+
+    def _unregister_resp(r: Any) -> None:
+        with resp_lock:
+            try:
+                resp_list.remove(r)
+            except ValueError:
+                pass
+
+    def _read_body_streaming(resp: Any) -> tuple[bytes | None, HttpResponseRecord | None]:
+        raw = getattr(resp, "raw", None)
+        _eof_known = lambda: getattr(raw, "length_remaining", None) == 0 and getattr(raw, "_decoder", None) is None
+        _past_dl = lambda: _cancelled() or (deadline_ts is not None and utc_now() > deadline_ts)
+        rem_body = _remaining_s()
+        if _past_dl():
+            return None, _timeout_record("request_deadline_exceeded_before_body")
+        if rem_body is not None:
+            if rem_body <= 0.0:
+                if _eof_known():
+                    return b"", None
+                return None, _timeout_record("request_deadline_exceeded_before_body")
+            _set_response_socket_timeout(resp, _cap_read_to(rem_body))
+
+        is_chunked = bool(getattr(raw, "chunked", False) and callable(getattr(raw, "supports_chunked_reads", None)) and raw.supports_chunked_reads())
+        chunks: list[bytes] = []
+        if raw is not None and callable(getattr(raw, "read1", None)) and not getattr(resp, "_content_consumed", False) and not is_chunked:
+            while True:
+                if _past_dl():
+                    return None, _timeout_record("request_deadline_exceeded_mid_stream")
+                rem_next = _remaining_s()
+                if rem_next is not None:
+                    if rem_next <= 0.0:
+                        if _eof_known():
+                            break
+                        return None, _timeout_record("request_deadline_exceeded_mid_stream")
+                    _set_response_socket_timeout(resp, _cap_read_to(rem_next))
+                chunk = raw.read1(65536, decode_content=True)
+                if _past_dl():
+                    return None, _timeout_record("request_deadline_exceeded_mid_stream")
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if _eof_known():
+                    break
+            return b"".join(chunks), None
+
+        for chunk in resp.iter_content(chunk_size=4096 if is_chunked else 65536):
+            if _past_dl():
+                return None, _timeout_record("request_deadline_exceeded_mid_stream")
+            if chunk:
+                chunks.append(chunk)
+            rem_next = _remaining_s()
+            if rem_next is not None:
+                if rem_next < 0.0:
+                    return None, _timeout_record("request_deadline_exceeded_mid_stream")
+                if rem_next > 0.0:
+                    _set_response_socket_timeout(resp, _cap_read_to(rem_next))
+        return b"".join(chunks), None
+
+    def _run_attempt_once(rem: float | None) -> tuple[HttpResponseRecord | None, bool, int | None, dict[str, str]]:
+        """Run one HTTP attempt. Returns `(record, should_retry, status_code, headers)`."""
         try:
+            req_kw: dict[str, Any] = {"stream": True} if use_stream else {}
+            if http_entered_event is not None:
+                http_entered_event.set()
             resp = session.request(
-                method=method.upper(),
+                method=method_u,
                 url=url,
                 headers=headers,
                 params=params,
-                timeout=timeout,
+                timeout=_effective_timeout(rem),
+                **req_kw,
             )
+            _register_resp(resp)
+            aborted = False
+            try:
+                if _cancelled() or (deadline_ts is not None and utc_now() > deadline_ts):
+                    aborted = True
+                    return _timeout_record("request_deadline_exceeded_after_headers"), False, None, {}
+                status = int(resp.status_code)
+                hdrs = {str(k): str(v) for k, v in resp.headers.items()}
+                final_url = str(resp.url or url)
+                if method_u == "HEAD":
+                    body = b""
+                elif use_stream and (
+                    callable(getattr(resp, "iter_content", None))
+                    or callable(getattr(getattr(resp, "raw", None), "read1", None))
+                ):
+                    body_opt, to_rec = _read_body_streaming(resp)
+                    if to_rec is not None:
+                        aborted = True
+                        return to_rec, False, None, {}
+                    assert body_opt is not None
+                    body = body_opt
+                else:
+                    body = resp.content
+            except BaseException:
+                aborted = True
+                raise
+            finally:
+                _unregister_resp(resp)
+                if use_stream or aborted or _cancelled():
+                    _close_response_quietly(resp, abort_sockets=aborted or _cancelled())
+
             seen = utc_now()
-            status = int(resp.status_code)
-            hdrs = {str(k): str(v) for k, v in resp.headers.items()}
-            final_url = str(resp.url or url)
-            body = resp.content if method.upper() != "HEAD" else b""
+            if _cancelled() or (deadline_ts is not None and seen > deadline_ts):
+                return _timeout_record("request_deadline_exceeded_post_response"), False, None, {}
 
             if status in (200, 206):
-                return HttpResponseRecord(
-                    status_code=status,
-                    content=body,
-                    headers=hdrs,
-                    url=final_url,
-                    wall_clock_seen_utc=seen,
-                    error_reason="ok",
-                    error_detail=None,
-                )
-
-            if status == 404:
-                return HttpResponseRecord(
-                    status_code=status,
-                    content=body,
-                    headers=hdrs,
-                    url=final_url,
-                    wall_clock_seen_utc=seen,
-                    error_reason="http_404_not_published",
-                    error_detail=f"HTTP 404 for {final_url}",
-                )
-
-            if status == 403:
-                return HttpResponseRecord(
-                    status_code=status,
-                    content=body,
-                    headers=hdrs,
-                    url=final_url,
-                    wall_clock_seen_utc=seen,
-                    error_reason="http_403_forbidden",
-                    error_detail=f"HTTP 403 for {final_url}",
-                )
-
-            if status == 400:
-                return HttpResponseRecord(
-                    status_code=status,
-                    content=body,
-                    headers=hdrs,
-                    url=final_url,
-                    wall_clock_seen_utc=seen,
-                    error_reason="http_400_bad_request",
-                    error_detail=body[:240].decode("utf-8", errors="replace"),
-                )
-
-            reason = "http_429_rate_limited" if status == 429 else "network_error"
-            last_record = HttpResponseRecord(
-                status_code=status,
-                content=body,
-                headers=hdrs,
-                url=final_url,
-                wall_clock_seen_utc=seen,
-                error_reason=reason,
-                error_detail=f"HTTP {status}: {body[:160].decode('utf-8', errors='replace')}",
-            )
-
-            if status in RETRYABLE_STATUS_CODES and attempt + 1 < attempts:
-                sleep_s = min(backoff_max_s, backoff_base_s * (2.0**attempt))
-                retry_after = hdrs.get("Retry-After") or hdrs.get("retry-after")
-                if retry_after is not None:
-                    try:
-                        ra_val = float(retry_after)
-                        if ra_val > 60.0 and status == 429:
-                            # Long daily quota block (e.g. 17,000s) — fail fast instead of stalling
-                            return last_record
-                        sleep_s = max(sleep_s, min(ra_val, backoff_max_s))
-                    except ValueError:
-                        pass
-                time.sleep(sleep_s)
-                continue
-            return last_record
-
-        except requests.exceptions.Timeout as exc:
+                return HttpResponseRecord(status, body, hdrs, final_url, seen, "ok", None), False, status, hdrs
+            fixed_map = {
+                404: ("http_404_not_published", f"HTTP 404 for {final_url}"),
+                403: ("http_403_forbidden", f"HTTP 403 for {final_url}"),
+                400: ("http_400_bad_request", body[:240].decode("utf-8", errors="replace")),
+            }
+            if status in fixed_map:
+                rsn, dtl = fixed_map[status]
+                return HttpResponseRecord(status, body, hdrs, final_url, seen, rsn, dtl), False, status, hdrs
+            rsn = "http_429_rate_limited" if status == 429 else "network_error"
+            dtl = f"HTTP {status}: {body[:160].decode('utf-8', errors='replace')}"
+            return HttpResponseRecord(status, body, hdrs, final_url, seen, rsn, dtl), status in RETRYABLE_STATUS_CODES, status, hdrs
+        except (requests.exceptions.RequestException, Urllib3HTTPError, http.client.HTTPException, OSError) as exc:
             seen = utc_now()
-            last_record = HttpResponseRecord(
-                status_code=None,
-                content=b"",
-                headers={},
-                url=url,
-                wall_clock_seen_utc=seen,
-                error_reason="timeout",
-                error_detail=f"{type(exc).__name__}: {exc}",
+            late = _cancelled() or (deadline_ts is not None and seen > deadline_ts)
+            is_to = isinstance(exc, requests.exceptions.Timeout) or _is_timeout_exception(exc) or late
+            return (
+                HttpResponseRecord(None, b"", {}, url, seen, "timeout" if is_to else "network_error", f"{type(exc).__name__}: {exc}"),
+                not late,
+                None,
+                {},
             )
-            if attempt + 1 < attempts:
-                time.sleep(min(backoff_max_s, backoff_base_s * (2.0**attempt)))
-                continue
-            return last_record
+        except (AttributeError, ValueError) as exc:
+            if _cancelled() or (deadline_ts is not None and utc_now() > deadline_ts):
+                return _timeout_record(f"request_cancelled_mid_read: {type(exc).__name__}: {exc}"), False, None, {}
+            raise
 
-        except (requests.exceptions.RequestException, OSError) as exc:
-            seen = utc_now()
-            last_record = HttpResponseRecord(
-                status_code=None,
-                content=b"",
-                headers={},
-                url=url,
-                wall_clock_seen_utc=seen,
-                error_reason="network_error",
-                error_detail=f"{type(exc).__name__}: {exc}",
+    def _run_attempt_bounded(rem: float | None) -> tuple[HttpResponseRecord | None, bool, int | None, dict[str, str]]:
+        if deadline_ts is None or _in_cancellable_worker:
+            return _run_attempt_once(rem)
+        done_evt = threading.Event()
+        box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                box["out"] = _run_attempt_once(rem)
+            except BaseException as exc:
+                box["exc"] = exc
+            finally:
+                done_evt.set()
+
+        thr = threading.Thread(target=_worker, daemon=True)
+        thr.start()
+        wait_cap = max(0.0, float(rem or 0.0))
+        mono_dl = time.monotonic() + wait_cap
+        if cancel_event is None:
+            done_evt.wait(timeout=wait_cap)
+        else:
+            while not done_evt.is_set() and not cancel_event.is_set():
+                left = mono_dl - time.monotonic()
+                if left <= 0.0:
+                    break
+                done_evt.wait(timeout=min(0.02, left))
+        if not done_evt.is_set():
+            local_cancel.set()
+            with resp_lock:
+                snap = list(resp_list)
+            _spawn_socket_abort(snap)
+            return _timeout_record("request_deadline_exceeded"), False, None, {}
+        if "exc" in box:
+            raise box["exc"]
+        return box["out"]
+
+    for attempt in range(attempts):
+        rem = _remaining_s()
+        if _cancelled() or (rem is not None and rem < MIN_DEADLINE_BUDGET_S):
+            if last_record is not None:
+                return last_record
+            return _timeout_record(
+                "request_cancelled" if _cancelled() else "request_deadline_exceeded",
+                attempted_http=False,
             )
-            if attempt + 1 < attempts:
-                time.sleep(min(backoff_max_s, backoff_base_s * (2.0**attempt)))
-                continue
+        rec, retryable, status, hdrs = _run_attempt_bounded(rem)
+        assert rec is not None
+        last_record = rec
+        if not retryable or attempt + 1 >= attempts:
             return last_record
+        sleep_s = min(backoff_max_s, backoff_base_s * (2.0**attempt))
+        if status is not None:
+            retry_after = hdrs.get("Retry-After") or hdrs.get("retry-after")
+            if retry_after is not None:
+                try:
+                    ra_val = float(retry_after)
+                    if ra_val > 60.0 and status == 429:
+                        return last_record
+                    sleep_s = max(sleep_s, min(ra_val, backoff_max_s))
+                except ValueError:
+                    pass
+        if _sleep_within_deadline(sleep_s):
+            continue
+        return last_record
 
     assert last_record is not None
     return last_record
@@ -423,7 +702,7 @@ def validate_single_grib2_message(msg_bytes: bytes | bytearray | memoryview) -> 
     if len(buf) < 20 or buf[:4] != b"GRIB" or buf[7] != 2:
         raise ValueError("Invalid GRIB2 Section 0 header")
     msg_len = struct.unpack(">Q", buf[8:16])[0]
-    if msg_len < 20 or msg_len > len(buf) or buf[msg_len - 4 : msg_len] != b"7777":
+    if msg_len < 20 or msg_len != len(buf) or buf[msg_len - 4 : msg_len] != b"7777":
         raise ValueError(
             f"Truncated or corrupt GRIB2 message (declared_len={msg_len}, actual_len={len(buf)})"
         )
@@ -545,6 +824,8 @@ def grib_step_metadata(gid: int) -> dict[str, Any]:
         "startStep", "endStep", "stepRange", "stepUnits", "indicatorOfUnitOfTimeRange",
         "shortName", "typeOfLevel", "level", "stepType", "typeOfStatisticalProcessing",
         "discipline", "parameterCategory", "parameterNumber", "dataType", "perturbationNumber",
+        "derivedForecast", "typeOfProcessedData", "numberOfForecastsInEnsemble",
+        "units", "dataDate", "dataTime",
     )}
 
 
@@ -604,6 +885,8 @@ def decode_regular_ll_grib2_message(
     msg_bytes: bytes,
     lats: np.ndarray,
     lons: np.ndarray,
+    *,
+    expected_derived_forecast: int | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Decode one `regular_ll` GRIB2 message in memory with `eccodes` and bilinearly sample at `(lats, lons)`."""
     clean_bytes = validate_single_grib2_message(msg_bytes)
@@ -621,6 +904,16 @@ def decode_regular_ll_grib2_message(
         j_scans_pos = int(eccodes.codes_get(gid, "jScansPositively"))
         i_scans_neg = int(eccodes.codes_get(gid, "iScansNegatively"))
         steps = grib_step_metadata(gid)
+        if expected_derived_forecast is not None:
+            df_code = steps.get("derivedForecast")
+            if (
+                not isinstance(df_code, Integral)
+                or isinstance(df_code, bool)
+                or int(df_code) != int(expected_derived_forecast)
+            ):
+                raise ValueError(
+                    f"Expected GRIB2 derivedForecast={expected_derived_forecast}, got {df_code!r}"
+                )
         units = str(eccodes.codes_get(gid, "units"))
         n_missing = int(eccodes.codes_get(gid, "numberOfMissing"))
         miss_val = float(eccodes.codes_get(gid, "missingValue"))

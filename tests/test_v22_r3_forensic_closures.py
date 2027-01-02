@@ -148,8 +148,15 @@ def test_p0_22_to_21_rollback_and_replaced_prefix():
 @pytest.mark.parametrize("locked,status", [(False, "completed"), (True, "queued"), (True, "in_progress"),
                                              (True, "waiting"), (True, "pending")])
 def test_p0_production_requires_lock_and_drained_writers(tmp_path, monkeypatch, locked, status):
-    answers = iter([{"lock_branch": {"enabled": locked}},
-                    [{"total_count": 2, "workflow_runs": [{"id": 1, "status": "completed"}]}, {"total_count": 2, "workflow_runs": [{"id": 2, "status": status}]}]])
+    replies = [{"lock_branch": {"enabled": locked}}]
+    if locked:
+        replies.append(dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state="disabled_manually"))
+        replies.append(dict(id=469268109, path=deploy_repo._COORDINATOR_WORKFLOW_PATH, state="disabled_manually"))
+    replies.append(
+        [{"total_count": 2, "workflow_runs": [{"id": 1, "status": "completed"}]},
+         {"total_count": 2, "workflow_runs": [{"id": 2, "status": status}]}]
+    )
+    answers = iter(replies)
     monkeypatch.setattr(deploy_repo, "_checked", lambda *a, **k: json.dumps(next(answers)))
     with pytest.raises(RuntimeError, match="Lock|drained"):
         deploy_repo._require_writer_fence(tmp_path, "gh", {}, deploy_repo.PRODUCTION_GITHUB_FULL_NAME, [])
@@ -171,11 +178,16 @@ def test_p0_workflow_fence_requires_manual_disable_and_repo_drain(tmp_path, monk
             return subprocess.CompletedProcess(cmd, 1, "", "gh: Resource not accessible (HTTP 403)")
         if cmd[-1] == f"repos/{repo}/actions/workflows/469268108":
             payload = dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state=state)
+        elif cmd[-1] == f"repos/{repo}/actions/workflows/path_clite_v2_coordinator.yml":
+            payload = dict(id=469268109, path=deploy_repo._COORDINATOR_WORKFLOW_PATH, state="disabled_manually")
         else:
             assert cmd[4:] == ["--paginate", "--slurp", f"repos/{repo}/actions/runs?per_page=100"]
             payload = [{"total_count": 2, "workflow_runs": [{"id": 1, "status": "completed"}]},
                        {"total_count": 2, "workflow_runs": [{"id": 2, "workflow_id": 99, "status": status}]}]
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+        body = json.dumps(payload)
+        if "-i" in cmd:
+            body = f"HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}"
+        return subprocess.CompletedProcess(cmd, 0, body, "")
 
     monkeypatch.setattr(deploy_repo, "_run_cmd", api)
     if accepted:
@@ -186,8 +198,13 @@ def test_p0_workflow_fence_requires_manual_disable_and_repo_drain(tmp_path, monk
 
 
 def test_p0_drained_branch_lock_is_sufficient_and_cannot_be_swapped(tmp_path, monkeypatch):
-    answers = iter([{"lock_branch": {"enabled": True}}, [{"total_count": 0, "workflow_runs": []}],
-                    {"lock_branch": {"enabled": False}}])
+    answers = iter([
+        {"lock_branch": {"enabled": True}},
+        dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state="disabled_manually"),
+        dict(id=469268109, path=deploy_repo._COORDINATOR_WORKFLOW_PATH, state="disabled_manually"),
+        [{"total_count": 0, "workflow_runs": []}],
+        {"lock_branch": {"enabled": False}},
+    ])
     monkeypatch.setattr(deploy_repo, "_checked", lambda *a, **k: json.dumps(next(answers)))
     args = (tmp_path, "gh", {}, deploy_repo.PRODUCTION_GITHUB_FULL_NAME, [])
     assert deploy_repo._require_writer_fence(*args) == "branch_lock"
@@ -200,7 +217,8 @@ def test_p0_disabled_fence_rejects_wrong_writer_or_incomplete_pages(tmp_path, mo
     workflow = dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state="disabled_manually")
     if bad_field != "truncated_runs":
         workflow[bad_field] = 123 if bad_field == "id" else ".github/workflows/other.yml"
-    answers = iter([{"lock_branch": {"enabled": False}}, workflow,
+    coord_wf = dict(id=469268109, path=deploy_repo._COORDINATOR_WORKFLOW_PATH, state="disabled_manually")
+    answers = iter([{"lock_branch": {"enabled": False}}, workflow, coord_wf,
                     [{"total_count": 1, "workflow_runs": []}]])
     monkeypatch.setattr(deploy_repo, "_checked", lambda *a, **k: json.dumps(next(answers)))
     with pytest.raises(RuntimeError, match="disabled_manually|Incomplete"):
@@ -243,13 +261,18 @@ def test_p0_disabled_writer_cutover_pins_both_heads_and_rechecks_fence(tmp_path,
             events.append("workflow")
             state = "active" if drift == "reactivated" and "push" in events else "disabled_manually"
             payload = dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state=state)
+        elif cmd[-1].endswith("/actions/workflows/path_clite_v2_coordinator.yml"):
+            payload = dict(id=469268109, path=deploy_repo._COORDINATOR_WORKFLOW_PATH, state="disabled_manually")
         elif cmd[-1].endswith("/actions/runs?per_page=100"):
             events.append("drain")
             payload = [{"total_count": 0, "workflow_runs": []}]
         else:
             assert cmd[1:] == ["auth", "status"]
             payload = {}
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+        body = json.dumps(payload)
+        if "-i" in cmd:
+            body = f"HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}"
+        return subprocess.CompletedProcess(cmd, 0, body, "")
 
     monkeypatch.setattr(deploy_repo, "_run_cmd", local)
     args.pop("remote_url")
@@ -270,6 +293,108 @@ def test_p0_disabled_writer_cutover_pins_both_heads_and_rechecks_fence(tmp_path,
     assert cli._deployment_succeeded(report, push_requested=True, dispatch_requested=True)
 
 
+def test_v221_initial_cutover_404_to_active_staged_coordinator_disable(tmp_path, monkeypatch, origin):
+    """End-to-end initial v2.2->v2.2.1 cutover (A-R3 P0-02):
+    1) Coordinator absent pre-push (structured HTTP/2.0 404).
+    2) Push #1 publishes ONLY an inert, non-scheduled, contents:read coordinator bootstrap.
+    3) Bootstrap coordinator is polled, disabled via PUT .../disable, and positively verified
+       disabled_manually under _require_writer_fence(allow_missing_coordinator=False).
+    4) ONLY AFTER verified dual disablement does Push #2 publish the real scheduled coordinator.
+    5) Post-push fence positively confirms BOTH workflows disabled_manually.
+    """
+    remote, args = origin
+    anchor = (args["trusted_anchor_seq"], args["trusted_anchor_sha256"])
+    monkeypatch.setattr(deploy_repo, "SEQ20_LIVE_ANCHOR_SEQ", anchor[0])
+    monkeypatch.setattr(deploy_repo, "SEQ20_LIVE_ANCHOR_ENTRY_SHA256", anchor[1])
+    monkeypatch.setattr(deploy_repo, "PRODUCTION_FLOOR_ANCHORS", [anchor])
+    monkeypatch.setattr(deploy_repo, "_smoke_test", lambda *a, **k: {})
+    monkeypatch.setattr(deploy_repo, "_resolve_gh_executable", lambda: "offline-gh")
+    monkeypatch.setattr(deploy_repo.time, "sleep", lambda _s: None)
+    run = deploy_repo._run_cmd
+    coord_state = {"status": "missing"}
+    events: list[str] = []
+    pushed_coord_yamls: list[str] = []
+
+    def _http(code: int, reason: str, body: str) -> str:
+        return f"HTTP/2.0 {code} {reason}\r\nContent-Type: application/json\r\n\r\n{body}"
+
+    def local(cmd, **kwargs):
+        if cmd[0] == "git":
+            if cmd[1] == "clone":
+                cmd = [*cmd[:-2], str(remote), "."]
+            if cmd[1] == "push":
+                assert cmd[2] == "origin" and cmd[3].endswith(":refs/heads/main")
+                res = run(cmd, **kwargs)
+                pushed_sha = cmd[3].split(":", 1)[0]
+                wf_blob = _git(remote, "show", f"{pushed_sha}:{deploy_repo._COORDINATOR_WORKFLOW_PATH}")
+                pushed_coord_yamls.append(wf_blob)
+                if len(pushed_coord_yamls) == 1:
+                    # Push #1 MUST be the inert bootstrap (ZERO schedule, contents: read ONLY!)
+                    assert "schedule:" not in wf_blob
+                    assert "actions: write" not in wf_blob
+                    assert "contents: read" in wf_blob
+                    coord_state["status"] = "active"
+                    events.append("push_inert_bootstrap")
+                else:
+                    # Push #2 publishes the real scheduled coordinator under verified dual disablement
+                    assert "schedule:" in wf_blob
+                    events.append("push_final_main")
+                return res
+            return run(cmd, **kwargs)
+        assert cmd[0] == "offline-gh"
+        if cmd[-1].endswith("/protection"):
+            return subprocess.CompletedProcess(cmd, 1, "", "gh: Resource not accessible (HTTP 403)")
+        if cmd[-1].endswith("/actions/workflows/469268108"):
+            payload = dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state="disabled_manually")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+        if cmd[-1].endswith("/actions/workflows/path_clite_v2_coordinator.yml"):
+            assert "-i" in cmd
+            if coord_state["status"] == "missing":
+                events.append("coord_404")
+                return subprocess.CompletedProcess(
+                    cmd, 1, _http(404, "Not Found", '{"message":"Not Found"}'), "gh: Not Found (HTTP 404)"
+                )
+            events.append(f"coord_{coord_state['status']}")
+            payload = dict(id=469268109, path=deploy_repo._COORDINATOR_WORKFLOW_PATH, state=coord_state["status"])
+            return subprocess.CompletedProcess(cmd, 0, _http(200, "OK", json.dumps(payload)), "")
+        if cmd[-1].endswith("/actions/workflows/469268109/disable"):
+            assert "-X" in cmd and "PUT" in cmd
+            coord_state["status"] = "disabled_manually"
+            events.append("coord_put_disable")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[-1].endswith("/actions/runs?per_page=100"):
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([{"total_count": 0, "workflow_runs": []}]), "")
+        assert cmd[1:] == ["auth", "status"]
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(deploy_repo, "_run_cmd", local)
+    args.pop("remote_url")
+    args.update(allow_production_upgrade=True, trigger_dispatch=True)
+    report = deploy_repo.upgrade_production_repo(tmp_path / "stage_404", **args)
+    assert events == [
+        "coord_404",
+        "coord_404",
+        "push_inert_bootstrap",
+        "coord_active",
+        "coord_put_disable",
+        "coord_disabled_manually",
+        "push_final_main",
+        "coord_disabled_manually",
+    ]
+    assert len(pushed_coord_yamls) == 2
+    assert report["coordinator_inert_bootstrap_used"] is True
+    assert report["coordinator_bootstrap_commit"] is not None
+    assert report["writer_fence_verified"] and report["writer_fence"] == "workflow_disabled"
+    assert report["ledger_commit_before"] == report["ledger_commit_after"]
+    assert any(c.get("step") == "push_inert_coordinator_bootstrap" and c.get("rc") == 0 for c in report["command_log"])
+    assert any(c.get("step") == "disable_newly_indexed_coordinator" and c.get("rc") == 0 for c in report["command_log"])
+    indexed = {w["path"]: w for w in report["workflows_indexed"]}
+    assert indexed[deploy_repo._WORKFLOW_PATH]["state"] == "disabled_manually"
+    assert indexed[deploy_repo._COORDINATOR_WORKFLOW_PATH]["state"] == "disabled_manually"
+    assert indexed[deploy_repo._COORDINATOR_WORKFLOW_PATH]["id"] == 469268109
+    assert cli._deployment_succeeded(report, push_requested=True, dispatch_requested=True)
+
+
 @pytest.mark.parametrize("cron,actual,expected", [
     ("0 22 * * *", "01:06:31", "2026-12-26T22:00Z"),
     ("45 5 * * *", "12:10:09", "2026-12-27T05:45Z"),
@@ -287,10 +412,14 @@ def test_p1_01_dec27_late_seals(cron, actual, expected):
 
 def test_p1_01_all_crons_are_bound_and_queues_distinct():
     workflow = (ROOT / deploy_repo._WORKFLOW_PATH).read_text()
-    crons = re.findall(r"^\s*- cron: '([^']+)'", workflow, re.M)
-    assert len(crons) == len(set(crons)) == len(cutoff.SCHEDULE_SLOTS) == 17
+    coord_wf = (ROOT / deploy_repo._COORDINATOR_WORKFLOW_PATH).read_text()
+    assert re.findall(r"^\s*- cron: '([^']+)'", workflow, re.M) == []
+    coord_crons = re.findall(r"^\s*- cron: '([^']+)'", coord_wf, re.M)
+    assert len(coord_crons) == len(set(coord_crons)) == 3
     assert "github.run_id" in workflow.split("concurrency:", 1)[1].split("env:", 1)[0]
-    for cron in crons:
+    assert "cancel-in-progress: false" in coord_wf
+    assert len(cutoff.SCHEDULE_SLOTS) == 17
+    for cron in cutoff.SCHEDULE_SLOTS:
         minute, hour = map(int, cron.split()[:2])
         created = INIT + pd.Timedelta(hours=hour, minutes=minute)
         slot = cutoff.resolve_schedule_slot(cron, created, now_utc=created + pd.Timedelta(days=2))
@@ -570,7 +699,7 @@ def test_p1_04_naefs_point_lead_median_cannot_hide_behind_mean(tmp_path, monkeyp
         stations_df=pd.DataFrame({"station_id": ["WMO_55591"]}), models=["naefs_bc"],
         leads=[120], extrema_leads=[], poll_until_utc=CUT, poll_interval_s=60,
     )
-    assert calls[0] == ("geavg", "ge50pt", "gespr") and all(c == ("ge50pt",) for c in calls[1:])
+    assert calls[0] == ("geavg", "ge50pt") and all(c == ("ge50pt",) for c in calls[1:])
     if fault == "persistent_timeout":
         assert report["poll_attempts"] == 4 and report["stopped_reason"] == "max_transient_retries_exhausted"
     else:
@@ -720,10 +849,12 @@ def _page(total, *ids):
         "string", "null", "negative", "inconsistent", "duplicate_across", "duplicate_within", "short", "extra",
         "bool_id", "zero_id", "negative_id", "str_id", "float_id", "not_run", "missing_id", "missing_status"])
 def test_r5_p1_06_incomplete_inventory(tmp_path, monkeypatch, locked, pages):
-    replies = [{"lock_branch": {"enabled": locked}}]
-    if not locked:
-        replies.append(dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state="disabled_manually"))
-    replies.append(pages)
+    replies = [
+        {"lock_branch": {"enabled": locked}},
+        dict(id=469268108, path=deploy_repo._WORKFLOW_PATH, state="disabled_manually"),
+        dict(id=469268109, path=deploy_repo._COORDINATOR_WORKFLOW_PATH, state="disabled_manually"),
+        pages,
+    ]
     monkeypatch.setattr(deploy_repo, "_checked", lambda *a, **kw: json.dumps(replies.pop(0)))
     with pytest.raises(RuntimeError, match="Actions"):
         deploy_repo._require_writer_fence(tmp_path, "gh", {}, deploy_repo.PRODUCTION_GITHUB_FULL_NAME, [])

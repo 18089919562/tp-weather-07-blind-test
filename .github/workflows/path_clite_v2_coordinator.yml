@@ -1,15 +1,83 @@
-name: Path C-Lite v2 Coordinator (Inert Bootstrap — Disabled Before Activation)
+name: Path C-Lite v2 Coordinator (Tier 1 Stateless Slot Reconciler)
 
 on:
+  schedule:
+    # Three staggered 15-min off-peak crons -> exact P=5m uniform heartbeat
+    # (2P + R_95 = 14m < W_min = 15m for seal-fast lead=6h preservation),
+    # avoiding :00/:05/:10/:15/:30/:45 global GitHub Actions congestion spikes.
+    - cron: '2,17,32,47 * * * *'
+    - cron: '7,22,37,52 * * * *'
+    - cron: '12,27,42,57 * * * *'
+
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (evaluate open slots without writing leases or dispatching workers)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
-  contents: read
+  contents: write
+  actions: write
+
+concurrency:
+  group: path-clite-v2-coordinator
+  cancel-in-progress: false
+
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONSAFEPATH: "1"
+  PYTHONPATH: "${{ github.workspace }}/src"
 
 jobs:
-  inert-bootstrap:
+  reconcile:
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 5
+
     steps:
-      - name: Inert bootstrap placeholder (no schedule, no write permissions)
-        run: echo "Inert coordinator bootstrap placeholder; awaiting verified disablement."
+      - name: Checkout main (stdlib coordinator only, shallow)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Setup Python 3.12 (bare stdlib only)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Read-only fetch of blind-test-ledger chain snapshot
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin blind-test-ledger:refs/remotes/origin/blind-test-ledger
+          git show origin/blind-test-ledger:ledger_chain.jsonl > "$RUNNER_TEMP/ledger_chain.jsonl"
+
+      - name: Run stateless UTC slot coordinator tick (CAS on blind-test-leases)
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --leases-dir "$RUNNER_TEMP/leases_repo"
+            --auth-source-repo "$GITHUB_WORKSPACE"
+            --ledger-chain "$RUNNER_TEMP/ledger_chain.jsonl"
+            --coordinator-run-id "$GITHUB_RUN_ID"
+            --github-repo "$GITHUB_REPOSITORY"
+            --worker-workflow "path_clite_v2_blind_test.yml"
+            --worker-ref "main"
+          )
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ARGS+=(--dry-run)
+          else
+            ARGS+=(--dispatch-github)
+          fi
+          python -B -m path_clite_v2.cli coordinator-tick "${ARGS[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

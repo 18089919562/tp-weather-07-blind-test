@@ -1694,12 +1694,14 @@ def test_v22_iter2_workflow_safepath_c05_merge_and_p2_01_symlink_hygiene(tmp_pat
     (src_tree / ".agents" / "junk.txt").write_text("x")
     (src_tree / "keep.txt").write_text("ok")
     dst_tree = tmp_path / "clean_dst"
-    deploy_repo._copy_tree_clean(src_tree, dst_tree)
+    deploy_repo._copy_tree_clean(src_tree, dst_tree, staging_parent=tmp_path)
     assert (dst_tree / "keep.txt").is_file() and not (dst_tree / ".agents").exists()
 
     (src_tree / "evil_link").symlink_to(src_tree / "keep.txt")
     with pytest.raises(ValueError, match="symlink"):
-        deploy_repo._copy_tree_clean(src_tree, tmp_path / "clean_dst2")
+        deploy_repo._copy_tree_clean(src_tree, tmp_path / "clean_dst2", staging_parent=tmp_path)
+    with pytest.raises(TypeError):
+        deploy_repo._copy_tree_clean(src_tree, tmp_path / "clean_dst3")  # type: ignore[call-arg]
 
     assert "/home/antigravity" not in (ROOT / "src" / "path_clite_v2" / "deploy_repo.py").read_text(encoding="utf-8")
 

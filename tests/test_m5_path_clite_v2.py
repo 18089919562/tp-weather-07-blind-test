@@ -961,20 +961,33 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     perm_idx = next(i for i, ln in enumerate(lines) if ln.strip() == "permissions:")
     assert lines[perm_idx + 1].strip() == "contents: write"
 
-    # Extract all scheduled crons
-    crons = re.findall(r"-\s*cron:\s*['\"]([^'\"]+)['\"]", raw)
-    cron_set = set(crons)
-    assert len(crons) == len(cron_set), "Duplicate cron schedule entries detected"
+    # Extract scheduled crons: v2.2.1 moved scheduling off the worker to the Tier 1 stateless coordinator.
+    worker_crons = re.findall(r"-\s*cron:\s*['\"]([^'\"]+)['\"]", raw)
+    assert worker_crons == [], "Worker workflow must not retain delayed fixed-time crons"
+
+    coord_path = WORKFLOW_PATH.parent / "path_clite_v2_coordinator.yml"
+    assert coord_path.is_file(), "Missing Tier 1 coordinator workflow YAML"
+    coord_raw = coord_path.read_text(encoding="utf-8")
+    coord_crons = re.findall(r"-\s*cron:\s*['\"]([^'\"]+)['\"]", coord_raw)
+    assert len(coord_crons) == len(set(coord_crons)) == 3
+    coord_mins: set[int] = set()
+    for expr in coord_crons:
+        m_field, *rest = expr.split()
+        assert rest == ["*", "*", "*", "*"]
+        coord_mins.update(int(x) for x in m_field.split(","))
+    assert coord_mins == {2, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57}
+    assert "cancel-in-progress: false" in coord_raw
+
+    from path_clite_v2.coordinator import COORDINATOR_SLOTS
     from path_clite_v2.cutoff import SCHEDULE_SLOTS
 
     seals = {"45 5 * * *": "seal-fast", "45 17 * * *": "seal-fast",
              "0 10 * * *": "seal-full", "0 22 * * *": "seal-full"}
-    assert cron_set == set(SCHEDULE_SLOTS)
+    assert len(SCHEDULE_SLOTS) == len(COORDINATOR_SLOTS) == 17
     for mandated, action in seals.items():
         assert SCHEDULE_SLOTS[mandated][0] == action
     concurrency = " ".join(raw.split("concurrency:", 1)[1].split("env:", 1)[0].split())
     assert concurrency == "group: path-clite-v2-${{ github.run_id }} cancel-in-progress: false"
-    assert len(cron_set - seals.keys()) == 13
     options = raw.split("workflow_dispatch:", 1)[1].split("cycle_utc:", 1)[0]
     actions = set(re.findall(r"^\s*- ([a-z0-9-]+)$", options, re.MULTILINE))
     assert {a for a in actions if a.startswith("seal-")} == set(seals.values())
@@ -984,48 +997,10 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
         "harvest-wave3a", "harvest-wave3b", "harvest-wave4", "collect-obs",
     }
     assert all(SCHEDULE_SLOTS[c][0] == "harvest-mosmix" for c in ("35 22 * * *", "35 10 * * *"))
-    # Verify MOSMIX 35 minutes after each full seal and pre-cutoff waves.
-    for aligned in (
-        "35 22 * * *",
-        "35 10 * * *",
-        "20 3 * * *",
-        "10 4 * * *",
-        "45 6 * * *",
-        "40 7 * * *",
-        "25 8 * * *",
-        "20 15 * * *",
-        "10 16 * * *",
-        "45 18 * * *",
-        "40 19 * * *",
-        "25 20 * * *",
-        "15 1 * * *",
-    ):
-        assert aligned in cron_set, f"Missing aligned harvest/obs cron {aligned!r}"
-
-    # Expand paired UTC hours. Only the four seal times may coincide with a cutoff.
-    cutoffs = {345, 600, 1065, 1320}
-    cron_mins: set[int] = set()
-    for expr in cron_set:
-        minute, hours, *fields = expr.split()
-        assert fields == ["*", "*", "*"]
-        for hour in hours.split(","):
-            m_val = int(hour) * 60 + int(minute)
-            assert m_val not in cron_mins
-            cron_mins.add(m_val)
-            if expr in seals:
-                assert m_val in cutoffs
-            else:
-                assert not any(cut - 45 < m_val <= cut for cut in cutoffs)
-    assert cutoffs <= cron_mins
-    assert len(cron_mins) == 17
-    for m_val in cron_mins - cutoffs:
-        if m_val < 720 and m_val + 720 in cron_mins:
-            assert not (255 < m_val <= 345 or 510 < m_val <= 600)
-
-    assert 'resolve-schedule --cron "$CRON" --created-at "$CREATED"' in raw
     assert {slot[0] for slot in SCHEDULE_SLOTS.values()} <= actions
+    assert {slot.wave for slot in COORDINATOR_SLOTS} <= actions
 
-    # Verify MOSMIX bounded polling, unified pre-Fast 80m poll across all 4 Fast models, standalone wave1b/wave2 compatibility, wave4 80m poll, and CMA GRAPES
+    # Verify MOSMIX bounded polling, unified pre-Fast 100m poll across Fast models (+ gespr), standalone wave1b/wave2 compatibility, wave4 80m poll, and CMA GRAPES
     assert "harvest-pre-fast" in raw
     assert "harvest-wave1b" in raw
     assert "harvest-wave2" in raw
@@ -1034,7 +1009,7 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     pre_fast_m = re.search(r"harvest-pre-fast\)(.*?);;", raw, flags=re.DOTALL)
     assert pre_fast_m is not None, "Missing harvest-pre-fast case arm in workflow YAML"
     pre_fast_body = pre_fast_m.group(1)
-    assert "--models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single" in pre_fast_body
+    assert "--models noaa_gfs,noaa_gefs_avg,noaa_gefs_spr,noaa_aigfs,ecmwf_aifs_single" in pre_fast_body
     assert "--poll-until-utc fast --max-poll-minutes 100 --poll-interval-s 90" in pre_fast_body
     assert "--max-poll-minutes 45" not in pre_fast_body
     assert "--models noaa_gfs,noaa_gefs_avg,noaa_aigfs" in raw and "--max-poll-minutes 50" in raw
@@ -1044,9 +1019,10 @@ def test_github_actions_workflow_yaml_structural_lint() -> None:
     assert "cma_grapes_global" in WAVE_MODEL_GROUPS["wave3b"]
     assert "cma_grapes_global" in WAVE_MODEL_GROUPS["wave4"]
     assert set(WAVE_MODEL_GROUPS["wave1b"]) == {"noaa_gfs", "noaa_gefs_avg", "noaa_aigfs"}
+    assert "noaa_gefs_spr" in WAVE_MODEL_GROUPS["wave1"]
 
     dispatch = raw.split("workflow_dispatch:", 1)[1].split("permissions:", 1)[0]
-    for name in ("action", "cycle_utc", "cutoff_mode", "dry_run"):
+    for name in ("action", "cycle_utc", "cutoff_mode", "dry_run", "lease_token", "trigger_tier"):
         assert f"      {name}:" in dispatch
     gate_cmd = "python -m path_clite_v2.cli verify-ledger --require-nonempty"
     gate = raw.split("Hard Gate — Verify Cryptographic Hash-Chain Ledger Before Commit", 1)[1].split("- name:", 1)[0]

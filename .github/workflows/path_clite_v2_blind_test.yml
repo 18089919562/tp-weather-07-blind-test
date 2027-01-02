@@ -1,30 +1,6 @@
 name: Path C-Lite v2 Blind Test (Arrival-Time Cutoff & >=8-Week Winter Ledger)
 
 on:
-  schedule:
-    # --- Pre-cutoff wave-aligned harvesters (outside 90m 12h-paired pre-cutoff exclusion windows; stop new polls 120s before deadline) ---
-    - cron: '35 22 * * *'   # MOSMIX pre-init harvest (21Z MOSMIX for next 00Z cycle; empirical pub +75..77m, bounded 15m poll)
-    - cron: '35 10 * * *'   # MOSMIX pre-init harvest (09Z MOSMIX for 12Z cycle; empirical pub +75..77m, bounded 15m poll)
-    - cron: '20 3 * * *'    # 00Z Wave 1 harvest (ICON, GFS, AI-GFS, GEFS)
-    - cron: '10 4 * * *'    # 00Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling no later than 05:43:00Z)
-    - cron: '45 6 * * *'    # 00Z Wave 3a harvest (AIFS-ENS, NAEFS BC)
-    - cron: '40 7 * * *'    # 00Z Wave 3b harvest (IFS 0.25 + early CMA GRAPES ~07:23Z within <=60m)
-    - cron: '25 8 * * *'    # 00Z Wave 4 pre-Full harvest (late CMA GRAPES ~09:27Z + polls IFS 0.1 no later than 09:58:00Z)
-    - cron: '20 15 * * *'   # 12Z Wave 1 harvest (ICON, GFS, AI-GFS, GEFS)
-    - cron: '10 16 * * *'   # 12Z Pre-Fast harvest (Wave 1b GFS/GEFS/AI-GFS + Wave 2 AIFS polling no later than 17:43:00Z)
-    - cron: '45 18 * * *'   # 12Z Wave 3a harvest (AIFS-ENS, NAEFS BC)
-    - cron: '40 19 * * *'   # 12Z Wave 3b harvest (IFS 0.25 + early CMA GRAPES ~19:23Z within <=60m)
-    - cron: '25 20 * * *'   # 12Z Wave 4 pre-Full harvest (late CMA GRAPES ~21:27Z + polls IFS 0.1 no later than 21:58:00Z)
-
-    # Four daily seals. The CLI waits for the first full second after cutoff.
-    - cron: '45 5 * * *'
-    - cron: '45 17 * * *'
-    - cron: '0 10 * * *'
-    - cron: '0 22 * * *'
-
-    # --- Dedicated Daily Observation & Full Ledger Audit ---
-    - cron: '15 1 * * *'    # Daily Ogimet SYNOP (incl. 333 Tmax/Tmin) + AWC METAR + Rolling Verification
-
   workflow_dispatch:
     inputs:
       action:
@@ -66,6 +42,20 @@ on:
         options:
           - 'false'
           - 'true'
+      lease_token:
+        description: 'Optional CAS lease token issued by Tier 1 coordinator'
+        required: false
+        default: ''
+        type: string
+      trigger_tier:
+        description: 'Trigger tier for slot lease provenance'
+        required: false
+        default: 'manual'
+        type: choice
+        options:
+          - manual
+          - tier1_coordinator
+          - tier2_external
 
 permissions:
   contents: write
@@ -108,7 +98,69 @@ jobs:
           cache: 'pip'
           cache-dependency-path: requirements.txt
 
+      - name: Resolve scheduled or dispatched action & early stdlib CAS slot claim (blind-test-leases)
+        id: dispatch
+        env:
+          ACTION: ${{ github.event.inputs.action || 'verify' }}
+          CYCLE: ${{ github.event.inputs.cycle_utc || 'auto' }}
+          MODE: ${{ github.event.inputs.cutoff_mode || 'prospective_strict' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          LEASE_TOKEN: ${{ github.event.inputs.lease_token || '' }}
+          TRIGGER_TIER: ${{ github.event.inputs.trigger_tier || 'manual' }}
+        run: |
+          set -euo pipefail
+          PATH_CLITE_V2_L7_MARKER_PATH="${RUNNER_TEMP:?RUNNER_TEMP must be set}/path_clite_v2_l7_marker.json"
+          echo "PATH_CLITE_V2_L7_MARKER_PATH=${PATH_CLITE_V2_L7_MARKER_PATH}" >> "$GITHUB_ENV"
+          rm -f "$PATH_CLITE_V2_L7_MARKER_PATH"
+          # Keep each dispatch value on a single line of GITHUB_OUTPUT.
+          for value in "$ACTION" "$CYCLE" "$MODE" "$DRY_RUN" "$LEASE_TOKEN" "$TRIGGER_TIER"; do
+            [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || exit 1
+          done
+          # Resolve cycle_utc cleanly using pure stdlib BEFORE claiming so (nominal_init_utc, wave)
+          # matches Tier 1 coordinator keys and stays fixed across retries even across UTC half-day rollovers.
+          if [[ "$ACTION" == seal-* ]]; then
+            CYCLE="$(python -B -c 'import sys; from path_clite_v2.coordinator import resolve_cycle_utc; print(resolve_cycle_utc(sys.argv[1]).isoformat())' "$CYCLE")"
+          elif [[ "$ACTION" != "verify" ]]; then
+            CYCLE="$(python -B -m path_clite_v2.coordinator resolve-cycle --cycle-utc "$CYCLE" --wave "$ACTION")"
+          fi
+
+          SKIP_EXECUTION="false"
+          LEASE_MANAGED="false"
+          if [[ "$ACTION" != "verify" && "$DRY_RUN" != "true" && "$MODE" == "prospective_strict" ]]; then
+            LEASE_MANAGED="true"
+            if [[ -z "$LEASE_TOKEN" ]]; then
+              CLAIM_JSON="$RUNNER_TEMP/claim_slot.json"
+              python -B -m path_clite_v2.cli claim-slot \
+                --leases-dir "$RUNNER_TEMP/leases_repo" \
+                --auth-source-repo "$GITHUB_WORKSPACE" \
+                --cycle-utc "$CYCLE" \
+                --wave "$ACTION" \
+                --trigger-tier "$TRIGGER_TIER" \
+                --worker-run-id "$GITHUB_RUN_ID" | tee "$CLAIM_JSON" | tee -a "$GITHUB_STEP_SUMMARY"
+              ACQUIRED="$(python -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("acquired") else "false")' "$CLAIM_JSON")"
+              if [[ "$ACQUIRED" == "true" ]]; then
+                LEASE_TOKEN="$(python -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["lease_token"])' "$CLAIM_JSON")"
+              else
+                REASON="$(python -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get("reason","skip"))' "$CLAIM_JSON")"
+                echo "Skipping duplicate or ineligible slot ($ACTION @ $CYCLE): reason=$REASON"
+                SKIP_EXECUTION="true"
+                LEASE_MANAGED="false"
+              fi
+            fi
+          fi
+
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
+          echo "cycle=$CYCLE" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          echo "lease_token=$LEASE_TOKEN" >> "$GITHUB_OUTPUT"
+          echo "trigger_tier=$TRIGGER_TIER" >> "$GITHUB_OUTPUT"
+          echo "lease_managed=$LEASE_MANAGED" >> "$GITHUB_OUTPUT"
+          echo "skip_execution=$SKIP_EXECUTION" >> "$GITHUB_OUTPUT"
+          echo "Resolved action=$ACTION cycle=$CYCLE mode=$MODE dry_run=$DRY_RUN tier=$TRIGGER_TIER lease_managed=$LEASE_MANAGED skip=$SKIP_EXECUTION"
+
       - name: Install pure-CPU dependencies & smoke-check eccodes C library
+        if: steps.dispatch.outputs.skip_execution == 'false'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq libeccodes0 libgomp1
           python -m pip install --upgrade pip
@@ -117,6 +169,7 @@ jobs:
           python -m path_clite_v2.cli audit-registry
 
       - name: Checkout durable blind-test-ledger branch (defeats 7d cache eviction & 60d cron disable)
+        if: steps.dispatch.outputs.skip_execution == 'false'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -127,46 +180,41 @@ jobs:
           python -m path_clite_v2.cli verify-ledger --require-nonempty --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry
           mkdir -p "$PATH_CLITE_V2_ARTIFACTS_DIR/snapshots" "$PATH_CLITE_V2_ARTIFACTS_DIR/verification"
 
-      - name: Resolve scheduled or dispatched action
-        id: dispatch
+      - name: Post-setup verify slot lease & double cutoff re-check (blind-test-leases)
+        id: lease_verify
+        if: steps.dispatch.outputs.skip_execution == 'false' && steps.dispatch.outputs.lease_managed == 'true'
         env:
-          ACTION: ${{ github.event.inputs.action }}
-          CYCLE: ${{ github.event.inputs.cycle_utc }}
-          MODE: ${{ github.event.inputs.cutoff_mode }}
-          DRY_RUN: ${{ github.event.inputs.dry_run }}
-          CRON: ${{ github.event.schedule }}
-          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ steps.dispatch.outputs.action }}
+          CYCLE: ${{ steps.dispatch.outputs.cycle }}
+          LEASE_TOKEN: ${{ steps.dispatch.outputs.lease_token }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            MODE="prospective_strict"
-            DRY_RUN="false"
-            CREATED="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
-            SLOT="$RUNNER_TEMP/schedule.json"
-            python -m path_clite_v2.cli resolve-schedule --cron "$CRON" --created-at "$CREATED" | tee "$SLOT" -a "$GITHUB_STEP_SUMMARY"
-            ACTION="$(jq -er .action "$SLOT")"
-            CYCLE="$(jq -er .cycle_utc "$SLOT")"
-          fi
-          # Keep each dispatch value on a single line of GITHUB_OUTPUT.
-          for value in "$ACTION" "$CYCLE" "$MODE" "$DRY_RUN"; do
-            [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || exit 1
-          done
-          # Keep the cycle fixed across retries, even if the UTC half-day changes.
-          if [[ "$ACTION" == seal-* ]]; then
-            CYCLE="$(python -c 'import sys; from path_clite_v2.cutoff import resolve_cycle_utc; print(resolve_cycle_utc(sys.argv[1]).isoformat())' "$CYCLE")"
-          fi
-          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
-          echo "cycle=$CYCLE" >> "$GITHUB_OUTPUT"
-          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
-          echo "Resolved action=$ACTION cycle=$CYCLE mode=$MODE dry_run=$DRY_RUN cron=$CRON"
+          VERIFY_JSON="$RUNNER_TEMP/verify_lease.json"
+          python -B -m path_clite_v2.cli verify-slot-lease \
+            --leases-dir "$RUNNER_TEMP/leases_repo" \
+            --auth-source-repo "$GITHUB_WORKSPACE" \
+            --cycle-utc "$CYCLE" \
+            --wave "$ACTION" \
+            --lease-token "$LEASE_TOKEN" \
+            --worker-run-id "$GITHUB_RUN_ID" | tee "$VERIFY_JSON" | tee -a "$GITHUB_STEP_SUMMARY"
+          PROCEED="$(python -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print("true" if d.get("proceed") else "false")' "$VERIFY_JSON")"
+          STATUS="$(python -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status","unknown"))' "$VERIFY_JSON")"
+          echo "proceed=$PROCEED" >> "$GITHUB_OUTPUT"
+          echo "status=$STATUS" >> "$GITHUB_OUTPUT"
+          echo "Post-setup lease verification: proceed=$PROCEED status=$STATUS"
 
       - name: Execute Path C-Lite v2 action
+        id: execute
+        if: steps.dispatch.outputs.skip_execution == 'false' && (steps.dispatch.outputs.lease_managed != 'true' || steps.lease_verify.outputs.proceed == 'true')
         env:
           ACTION: ${{ steps.dispatch.outputs.action }}
           CYCLE: ${{ steps.dispatch.outputs.cycle }}
           MODE: ${{ steps.dispatch.outputs.mode }}
+          LEASE_MANAGED: ${{ steps.dispatch.outputs.lease_managed }}
+          LEASE_TOKEN: ${{ steps.dispatch.outputs.lease_token }}
         run: |
+          set -euo pipefail
+          rm -f "$PATH_CLITE_V2_L7_MARKER_PATH"
           case "$ACTION" in
             harvest-mosmix)
               python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models mosmix --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 15 --poll-interval-s 60
@@ -175,7 +223,7 @@ jobs:
               python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models wave1 --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 45 --poll-interval-s 90
               ;;
             harvest-pre-fast)
-              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs,ecmwf_aifs_single --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 100 --poll-interval-s 90
+              python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_gefs_spr,noaa_aigfs,ecmwf_aifs_single --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 100 --poll-interval-s 90
               ;;
             harvest-wave1b)
               python -m path_clite_v2.cli collect-forecasts --cycle-utc "$CYCLE" --cutoff-channel fast --models noaa_gfs,noaa_gefs_avg,noaa_aigfs --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --poll-until-utc fast --max-poll-minutes 50 --poll-interval-s 90
@@ -205,10 +253,21 @@ jobs:
           committed_sha="$(git -C "$PATH_CLITE_V2_ARTIFACTS_DIR" show "$INPUT_LEDGER_COMMIT:live_forecasts_v2.parquet" | sha256sum | cut -d' ' -f1)"
           [[ "$INPUT_LIVE_FC_SHA256" == "$committed_sha" ]]
           printf 'INPUT_LEDGER_COMMIT=%s\nINPUT_LIVE_FC_SHA256=%s\n' "$INPUT_LEDGER_COMMIT" "$INPUT_LIVE_FC_SHA256" > "$GITHUB_WORKSPACE/.seal_input_state"
+          rm -f "$PATH_CLITE_V2_L7_MARKER_PATH"
+          seal_err_file="$RUNNER_TEMP/seal_stderr.log"
+          seal_rc=0
           python -m path_clite_v2.cli seal-cutoff --cycle-utc "$CYCLE" --cutoff-channel "${ACTION#seal-}" --cutoff-mode "$MODE" \
             --leads 6,12,24,48,72,120,168 --extrema-leads 24,36,48,60,72,84 --tp08-extrema-leads 24,36,48,60,72,84 \
             --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry \
-            --require-live-input-for-prospective --input-commit "$INPUT_LEDGER_COMMIT" --input-live-forecasts-sha256 "$INPUT_LIVE_FC_SHA256"
+            --require-live-input-for-prospective --input-commit "$INPUT_LEDGER_COMMIT" --input-live-forecasts-sha256 "$INPUT_LIVE_FC_SHA256" \
+            2>"$seal_err_file" || seal_rc=$?
+          cat "$seal_err_file" >&2
+          if [[ "$seal_rc" -ne 0 ]]; then
+            if grep -qE "Refusing (illegal|to forge) L7 empty snapshot|L7_REFUSAL_MARKER_WRITE_ERROR:" "$seal_err_file"; then
+              if [[ -n "${GITHUB_ENV:-}" ]]; then echo "PATH_CLITE_V2_L7_REFUSED=true" >> "$GITHUB_ENV"; fi
+            fi
+            exit "$seal_rc"
+          fi
           if [[ "$ACTION" == seal-full ]]; then
             python -m path_clite_v2.cli collect-obs --ogimet-spacing-sec 4.6
             python -m path_clite_v2.cli verify-live --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry
@@ -232,25 +291,65 @@ jobs:
             cd "$PATH_CLITE_V2_ARTIFACTS_DIR"
             git add -- live_forecasts_v2.parquet
             if ! git diff --cached --quiet -- live_forecasts_v2.parquet; then
+              if [[ "${LEASE_MANAGED:-false}" == "true" ]]; then
+                FENCE_JSON="$RUNNER_TEMP/harvest_commit_fence.json"
+                python -B -m path_clite_v2.cli verify-slot-lease \
+                  --mode publish_fence \
+                  --leases-dir "$RUNNER_TEMP/leases_repo" \
+                  --auth-source-repo "$GITHUB_WORKSPACE" \
+                  --cycle-utc "$CYCLE" \
+                  --wave "$ACTION" \
+                  --lease-token "$LEASE_TOKEN" \
+                  --worker-run-id "$GITHUB_RUN_ID" | tee "$FENCE_JSON" | tee -a "$GITHUB_STEP_SUMMARY"
+                FENCE_OK="$(python -B -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("proceed") else "false")' "$FENCE_JSON")"
+                if [[ "$FENCE_OK" != "true" ]]; then
+                  echo "Publish fence rejected stale or stolen lease before local harvest commit." >&2
+                  exit 1
+                fi
+              fi
               git commit -m "path_clite_v2($ACTION): refresh forecasts" -- live_forecasts_v2.parquet
             fi
           fi
 
       - name: Hard Gate — Verify Cryptographic Hash-Chain Ledger Before Commit
-        if: always()
+        id: verify_gate
+        if: always() && steps.dispatch.outputs.skip_execution == 'false'
         run: |
           python -m path_clite_v2.cli verify-ledger --require-nonempty --verify-registry --trusted-checkpoint "$PATH_CLITE_V2_TRUSTED_CHECKPOINT" --require-git-ancestry --trusted-anchor-seq 20 --trusted-anchor-sha256 7b473df1090b68bdb1785b0c9c396e9e43b5b769a67b38707aa6e4b2aa704191 --expected-min-entries 21
 
       - name: Commit & Fast-Forward Push Immutable Ledger to blind-test-ledger (retry x5)
-        if: success() && steps.dispatch.outputs.dry_run == 'false'
+        id: push_ledger
+        if: success() && steps.dispatch.outputs.dry_run == 'false' && steps.dispatch.outputs.skip_execution == 'false' && (steps.dispatch.outputs.lease_managed != 'true' || steps.lease_verify.outputs.proceed == 'true')
         env:
           ACTION: ${{ steps.dispatch.outputs.action }}
           CYCLE: ${{ steps.dispatch.outputs.cycle }}
           MODE: ${{ steps.dispatch.outputs.mode }}
+          LEASE_MANAGED: ${{ steps.dispatch.outputs.lease_managed }}
+          LEASE_TOKEN: ${{ steps.dispatch.outputs.lease_token }}
         run: |
           set -euo pipefail
+          check_publish_fence() {
+            if [[ "$LEASE_MANAGED" != "true" ]]; then
+              return 0
+            fi
+            FENCE_JSON="$RUNNER_TEMP/publish_fence.json"
+            python -B -m path_clite_v2.cli verify-slot-lease \
+              --mode publish_fence \
+              --leases-dir "$RUNNER_TEMP/leases_repo" \
+              --auth-source-repo "$GITHUB_WORKSPACE" \
+              --cycle-utc "$CYCLE" \
+              --wave "$ACTION" \
+              --lease-token "$LEASE_TOKEN" \
+              --worker-run-id "$GITHUB_RUN_ID" | tee "$FENCE_JSON" | tee -a "$GITHUB_STEP_SUMMARY"
+            FENCE_OK="$(python -B -c 'import json,sys; print("true" if json.load(open(sys.argv[1])).get("proceed") else "false")' "$FENCE_JSON")"
+            if [[ "$FENCE_OK" != "true" ]]; then
+              echo "Publish fence rejected stale or stolen lease before ledger publication." >&2
+              exit 1
+            fi
+          }
           cd "$PATH_CLITE_V2_ARTIFACTS_DIR"
           commit_ledger_changes() {
+            check_publish_fence
             git add -A -- ':(exclude).ledger_chain.lock'
             if git diff --cached --quiet; then
               if [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/blind-test-ledger)" ]]; then
@@ -263,6 +362,7 @@ jobs:
           }
           commit_ledger_changes
           for attempt in 1 2 3 4 5; do
+            check_publish_fence
             if git push origin blind-test-ledger; then
               echo "Pushed blind-test-ledger cleanly on attempt ${attempt}"
               exit 0
@@ -304,6 +404,7 @@ jobs:
               if [[ "${#merge_args[@]}" -gt 0 ]]; then
                 python -m path_clite_v2.cli merge-live-parquet "${merge_args[@]}"
                 if [[ "$ACTION" == harvest-* ]] && ! git diff --quiet HEAD -- live_forecasts_v2.parquet; then
+                  check_publish_fence
                   git commit -m "path_clite_v2($ACTION): merge forecasts" -- live_forecasts_v2.parquet
                 fi
               fi
@@ -318,7 +419,36 @@ jobs:
           done
           exit 1
 
+      - name: Complete slot lease on blind-test-leases
+        if: always() && steps.dispatch.outputs.lease_managed == 'true' && steps.lease_verify.outputs.proceed != 'false'
+        env:
+          ACTION: ${{ steps.dispatch.outputs.action }}
+          CYCLE: ${{ steps.dispatch.outputs.cycle }}
+          LEASE_TOKEN: ${{ steps.dispatch.outputs.lease_token }}
+          EXEC_OUTCOME: ${{ steps.execute.outcome }}
+          GATE_OUTCOME: ${{ steps.verify_gate.outcome }}
+          PUSH_OUTCOME: ${{ steps.push_ledger.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$EXEC_OUTCOME" == "success" && "$GATE_OUTCOME" == "success" && "$PUSH_OUTCOME" == "success" ]]; then
+            LEASE_STATUS="completed"
+          elif [[ -n "${PATH_CLITE_V2_L7_MARKER_PATH:-}" && -f "$PATH_CLITE_V2_L7_MARKER_PATH" ]] || [[ "${PATH_CLITE_V2_L7_REFUSED:-}" == "true" ]]; then
+            LEASE_STATUS="failed_l7"
+          else
+            LEASE_STATUS="failed_transient"
+          fi
+          python -B -m path_clite_v2.cli complete-slot \
+            --leases-dir "$RUNNER_TEMP/leases_repo" \
+            --auth-source-repo "$GITHUB_WORKSPACE" \
+            --cycle-utc "$CYCLE" \
+            --wave "$ACTION" \
+            --lease-token "$LEASE_TOKEN" \
+            --status "$LEASE_STATUS" \
+            --worker-run-id "$GITHUB_RUN_ID" \
+            --outcome "execute=${EXEC_OUTCOME},gate=${GATE_OUTCOME},push=${PUSH_OUTCOME}"
+
       - name: Upload 90-Day Redundancy Artifacts (> 56-day Winter Window)
+        if: success() && steps.dispatch.outputs.skip_execution == 'false' && steps.execute.outcome == 'success' && (steps.dispatch.outputs.lease_managed != 'true' || steps.lease_verify.outputs.proceed == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: path-clite-v2-ledger-${{ github.run_id }}
@@ -329,7 +459,7 @@ jobs:
           retention-days: 90
 
       - name: Optional Zero-Secret-Hardcoded Google Drive Mirror (rclone)
-        if: steps.dispatch.outputs.dry_run != 'true'
+        if: success() && steps.dispatch.outputs.dry_run != 'true' && steps.dispatch.outputs.skip_execution == 'false' && steps.execute.outcome == 'success' && (steps.dispatch.outputs.lease_managed != 'true' || steps.lease_verify.outputs.proceed == 'true')
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
           GDRIVE_REMOTE: ${{ vars.GDRIVE_PATH_CLITE_V2_REMOTE }}

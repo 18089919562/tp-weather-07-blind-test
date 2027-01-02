@@ -41,6 +41,23 @@ CHANNEL_OFFSETS: Final[dict[str, pd.Timedelta]] = {
     "full": FULL_CUTOFF_OFFSET,
 }
 
+# Diagnostic-only ensemble spread models never emit point predictions in ShadowEngineV2
+# and must NEVER alter L7 point-snapshot eligibility (`models_included` / `models_excluded_cutoff`
+# / `models_missing_other`).
+SPREAD_DIAGNOSTIC_MODELS: Final[frozenset[str]] = frozenset({"noaa_gefs_spr", "naefs_bc_gespr"})
+
+
+def exclude_diagnostic_spread_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """Explicitly strip diagnostic-only spread rows (`noaa_gefs_spr`, `naefs_bc_gespr`, or `is_spread=True`)."""
+    if df is None or df.empty:
+        return df
+    mask = pd.Series(False, index=df.index)
+    if "model_name" in df.columns:
+        mask |= df["model_name"].astype(str).isin(SPREAD_DIAGNOSTIC_MODELS)
+    if "is_spread" in df.columns:
+        mask |= df["is_spread"].fillna(False).astype(bool)
+    return df.loc[~mask].copy() if bool(mask.any()) else df
+
 
 def compute_cutoff_utc(init_utc: pd.Timestamp | str, channel: str) -> pd.Timestamp:
     """Compute exact arrival-time cutoff deadline `T_cut` in UTC-ns."""
@@ -203,6 +220,7 @@ class CutoffGateResult:
     models_missing_other: list[str]
     models_partially_excluded_cutoff: dict[str, list[int]] = field(default_factory=dict)
     per_model_audit: dict[str, dict[str, Any]] = field(default_factory=dict)
+    spread_models_audit: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -220,6 +238,7 @@ class CutoffGateResult:
             },
             "models_missing_other": list(self.models_missing_other),
             "per_model_audit": dict(self.per_model_audit),
+            "spread_models_audit": dict(self.spread_models_audit),
         }
 
 
@@ -421,6 +440,7 @@ def apply_cutoff_gate(
     models_missing_other: set[str] = set()
     models_partially_excluded_cutoff: dict[str, list[int]] = {}
     per_model_audit: dict[str, dict[str, Any]] = {}
+    spread_models_audit: dict[str, dict[str, Any]] = {}
 
     for mname, grp in audit_df.groupby("model_name", sort=True):
         m_str = str(mname)
@@ -429,6 +449,11 @@ def apply_cutoff_gate(
         n_cut = int((grp["missing_reason"] == "cutoff_exceeded").sum())
         n_oth = n_tot - n_adm - n_cut
         orig_grp = sub.loc[grp.index]
+        is_spread_only = m_str in SPREAD_DIAGNOSTIC_MODELS or (
+            "is_spread" in orig_grp.columns
+            and len(orig_grp) > 0
+            and bool(orig_grp["is_spread"].fillna(False).astype(bool).all())
+        )
         lm_max = orig_grp["upstream_last_modified_utc"].max()
         fs_max = orig_grp["wall_clock_first_seen_utc"].max()
         eff_max = orig_grp["effective_avail_utc"].max()
@@ -438,6 +463,28 @@ def apply_cutoff_gate(
         leads_cut = sorted(
             int(x) for x in grp.loc[grp["missing_reason"] == "cutoff_exceeded", "forecast_lead_hours"].unique()
         )
+
+        model_audit_rec = {
+            "n_rows_total": n_tot,
+            "n_rows_admitted": n_adm,
+            "n_rows_cutoff_exceeded": n_cut,
+            "n_rows_other_missing": n_oth,
+            "leads_admitted": leads_adm,
+            "leads_cutoff_exceeded": leads_cut,
+            "max_upstream_last_modified_utc": format_utc_iso(lm_max),
+            "max_wall_clock_first_seen_utc": format_utc_iso(fs_max),
+            "max_effective_avail_utc": format_utc_iso(eff_max),
+            "availability_tiers": tiers_seen,
+            "missing_reasons_after_gate": reasons_seen,
+            "is_spread_diagnostic": bool(is_spread_only),
+        }
+        per_model_audit[m_str] = model_audit_rec
+
+        if is_spread_only:
+            # Diagnostic-only spread models are tracked separately and MUST NOT participate in
+            # point-snapshot L7 eligibility (`models_included` / `models_excluded_cutoff` / `models_missing_other`).
+            spread_models_audit[m_str] = dict(model_audit_rec)
+            continue
 
         # Strictly disjoint partition: models_included ∩ models_excluded_cutoff == ∅.
         # Models with >= 1 admitted lead and >= 1 cutoff-exceeded lead are included and tracked
@@ -451,20 +498,6 @@ def apply_cutoff_gate(
         # A failed lead is independent of the fate of the model's other leads.
         if n_oth > 0:
             models_missing_other.add(m_str)
-
-        per_model_audit[m_str] = {
-            "n_rows_total": n_tot,
-            "n_rows_admitted": n_adm,
-            "n_rows_cutoff_exceeded": n_cut,
-            "n_rows_other_missing": n_oth,
-            "leads_admitted": leads_adm,
-            "leads_cutoff_exceeded": leads_cut,
-            "max_upstream_last_modified_utc": format_utc_iso(lm_max),
-            "max_wall_clock_first_seen_utc": format_utc_iso(fs_max),
-            "max_effective_avail_utc": format_utc_iso(eff_max),
-            "availability_tiers": tiers_seen,
-            "missing_reasons_after_gate": reasons_seen,
-        }
 
     return CutoffGateResult(
         cycle_utc=init_ts,
@@ -480,4 +513,5 @@ def apply_cutoff_gate(
             k: models_partially_excluded_cutoff[k] for k in sorted(models_partially_excluded_cutoff)
         },
         per_model_audit=per_model_audit,
+        spread_models_audit=spread_models_audit,
     )
