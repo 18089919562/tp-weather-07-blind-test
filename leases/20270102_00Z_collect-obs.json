@@ -1,0 +1,17 @@
+{
+  "schema_version": "path_clite_v221_slot_lease_v1",
+  "slot_key": "20270102_00Z_collect-obs",
+  "nominal_init_utc": "2027-01-02T00:00:00Z",
+  "wave": "collect-obs",
+  "cutoff_channel": "obs",
+  "cutoff_utc": null,
+  "status": "claimed",
+  "trigger_tier": "tier1_coordinator",
+  "lease_token": "d7d98e0c89d62811f30dc2ea0f896bdd",
+  "coordinator_run_id": 53300616044,
+  "worker_run_id": null,
+  "claimed_utc": "2027-01-02T12:58:42Z",
+  "lease_expires_utc": "2027-01-02T13:13:42Z",
+  "completed_utc": null,
+  "outcome": null
+}
