@@ -9,9 +9,9 @@
   "trigger_tier": "tier1_coordinator",
   "lease_token": "71e18f1e7796f3292097b1179d5d26fb",
   "coordinator_run_id": 53300616044,
-  "worker_run_id": null,
+  "worker_run_id": 53300639478,
   "claimed_utc": "2027-01-02T12:58:45Z",
-  "lease_expires_utc": "2027-01-02T13:18:45Z",
+  "lease_expires_utc": "2027-01-02T13:19:56Z",
   "completed_utc": null,
   "outcome": null
 }
