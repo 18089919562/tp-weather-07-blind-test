@@ -1,0 +1,15 @@
+name: Path C-Lite v2 Coordinator (Inert Bootstrap — Disabled Before Activation)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inert-bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Inert bootstrap placeholder (no schedule, no write permissions)
+        run: echo "Inert coordinator bootstrap placeholder; awaiting verified disablement."
