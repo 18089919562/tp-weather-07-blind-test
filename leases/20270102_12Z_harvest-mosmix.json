@@ -5,13 +5,13 @@
   "wave": "harvest-mosmix",
   "cutoff_channel": "fast",
   "cutoff_utc": "2027-01-02T17:45:00Z",
-  "status": "claimed",
+  "status": "completed",
   "trigger_tier": "tier1_coordinator",
   "lease_token": "7b7c3215335504f871755e32bfef6e5c",
   "coordinator_run_id": 53300616044,
   "worker_run_id": 53300643980,
   "claimed_utc": "2027-01-02T12:58:48Z",
   "lease_expires_utc": "2027-01-02T13:24:59Z",
-  "completed_utc": null,
-  "outcome": null
+  "completed_utc": "2027-01-02T13:03:50Z",
+  "outcome": "execute=success,gate=success,push=success"
 }
